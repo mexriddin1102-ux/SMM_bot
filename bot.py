@@ -1,0 +1,5462 @@
+import asyncio
+import copy
+import html
+import inspect
+import json
+import math
+import logging
+import os
+import random
+import re
+import sqlite3
+import time as _tm
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse, quote
+
+import aiohttp
+from dotenv import load_dotenv
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.exceptions import TelegramBadRequest, TelegramConflictError, TelegramNetworkError, TelegramUnauthorizedError
+from aiogram.filters import CommandStart, Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup,
+    InlineKeyboardButton, BotCommand, FSInputFile, BufferedInputFile,
+)
+
+# ===================== CONFIG =====================
+load_dotenv()
+# Qiymatlar .env dan olinadi; .env bo'lmasa quyidagi standart qiymatlar ishlatiladi.
+# Bot tokeni to'g'ridan-to'g'ri koddan olinadi (.env dagi eski qiymat ta'sir qilmaydi)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ORDER_CHANNEL = os.getenv("ORDER_CHANNEL", "")          # SMM buyurtmalar kanali: @kanal_nomi yoki -100...
+CONTACT_CHANNEL = os.getenv("CONTACT_CHANNEL", "") or ORDER_CHANNEL  # "Admin bilan bog'lanish" xabarlari kanali
+CARD_NUMBER = os.getenv("CARD_NUMBER", "")
+DB_PATH = os.getenv("DB_PATH", "supreme_bot.db")
+CLICK_PROVIDER_TOKEN = os.getenv("CLICK_PROVIDER_TOKEN", "")      # BotFather -> Payments -> CLICK dan olingan token
+CLICK_MIN = int(os.getenv("CLICK_MIN", "1000"))                  # minimal summa (so'm)
+CLICK_MAX = int(os.getenv("CLICK_MAX", "5000000"))               # maksimal summa (so'm)
+SMM_API_URL = os.getenv("SMM_API_URL", "https://uzbek-seen.uz/api/v2")                         # SMM-panel API manzili, masalan: https://sayt.com/api/v2
+SMM_API_KEY = os.getenv("SMM_API_KEY", "")
+# Virtual raqamlar (Uzbek Seen num_api_v2)
+NUM_API_URL = os.getenv("NUM_API_URL", "https://uzbek-seen.uz/num_api_v2/")
+NUM_API_KEY = os.getenv("NUM_API_KEY", "")
+NUM_MARKUP_MIN = int(os.getenv("NUM_MARKUP_MIN", "300"))     # ustama: kamida (so'm)
+NUM_MARKUP_MAX = int(os.getenv("NUM_MARKUP_MAX", "1000"))    # ustama: ko'pi bilan (so'm)
+NUM_MARKUP_PCT = int(os.getenv("NUM_MARKUP_PCT", "15"))      # ustama: provayder narxining foizi
+DONAT_API_URL = os.getenv("DONAT_API_URL", "https://uzbek-seen.uz/api/v3")      # Stars / Premium / Donat API
+DONAT_API_KEY = os.getenv("DONAT_API_KEY", "")
+DONAT_MARKUP_PCT = int(os.getenv("DONAT_MARKUP_PCT", "10"))                     # donat ustamasi (%)
+DONAT_MARKUP_MIN = int(os.getenv("DONAT_MARKUP_MIN", "1000"))                   # donat ustamasi kamida (so'm)
+DONAT_LOW_BALANCE = int(os.getenv("DONAT_LOW_BALANCE", "100000"))               # provayder balansi shundan kam bo'lsa ogohlantiradi
+HAMYON_URL = os.getenv("HAMYON_URL", "https://hamyon-api.uz")
+HAMYON_SHOP_ID = os.getenv("HAMYON_SHOP_ID", "")
+HAMYON_SHOP_KEY = os.getenv("HAMYON_SHOP_KEY", "")
+HAMYON_MIN = int(os.getenv("HAMYON_MIN", "1000"))
+HAMYON_MAX = int(os.getenv("HAMYON_MAX", "5000000"))
+PROMO_STICKER = os.getenv("PROMO_STICKER", "")             # promokod e'loni uchun animatsiyali stiker file_id (ixtiyoriy)
+WELCOME_STICKER = os.getenv("WELCOME_STICKER", "")   # animatsiyali stiker file_id (ixtiyoriy)
+BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "banner.jpg")
+REFERRAL_IMG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "referral.jpg")
+REFERRAL_FILE_ID = None
+BANNER_FILE_ID = None  # birinchi yuborishdan keyin saqlanadi (tezroq ishlashi uchun)
+VALID_PROMOCODE = os.getenv("VALID_PROMOCODE", "aiyordamchibor").strip().lower()
+PROMOCODE_REWARD = int(os.getenv("PROMOCODE_REWARD", "1000"))
+REFERRAL_BONUS = int(os.getenv("REFERRAL_BONUS", "300"))
+GAME_WIN_REWARD_TIYIN = int(os.getenv("GAME_WIN_REWARD_TIYIN", "2000"))  # 2000 tiyin = 20 so'm (har g'alabaga)
+GAME_DAILY_LIMIT = int(os.getenv("GAME_DAILY_LIMIT", "50"))           # kuniga nechta g'alabaga bonus (0 = cheksiz)
+PREMIUM_DISCOUNT = int(os.getenv("PREMIUM_DISCOUNT", "100"))           # Telegram narxidan necha so'm arzon
+PREMIUM_MARKUP = int(os.getenv("PREMIUM_MARKUP", "10000"))             # ustama (so'm)
+PREMIUM_DISABLED_MONTHS = {int(x) for x in os.getenv("PREMIUM_DISABLED_MONTHS", "").split(",") if x.strip().isdigit()}  # hozircha ishlamaydigan muddatlar
+# Ko'rinmas hikoya (tashqi API orqali, ochiq akkauntlar uchun). {username} o'rniga akkaunt nomi qo'yiladi.
+STORY_API_URL = os.getenv("STORY_API_URL", "https://instagram-scraper-stable-api.p.rapidapi.com/get_ig_user_stories.php")
+STORY_API_KEY = os.getenv("STORY_API_KEY", "")
+STORY_API_KEY_HEADER = os.getenv("STORY_API_KEY_HEADER", "x-rapidapi-key")
+STORY_API_HOST = os.getenv("STORY_API_HOST", "instagram-scraper-stable-api.p.rapidapi.com")
+STORY_API_METHOD = os.getenv("STORY_API_METHOD", "POST").upper()      # POST (form-data) yoki GET
+STORY_API_FIELD = os.getenv("STORY_API_FIELD", "username_or_url")     # form maydoni nomi
+STORY_DAILY_LIMIT = int(os.getenv("STORY_DAILY_LIMIT", "3"))  # bepul, shuning uchun kuniga so'rovlar chegarasi (0 = cheksiz)
+STORY_MAX_ITEMS = int(os.getenv("STORY_MAX_ITEMS", "10"))
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN topilmadi. .env faylga BOT_TOKEN=... deb yozing.")
+
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
+http_session: aiohttp.ClientSession | None = None
+
+
+def chat_target(value: str):
+    """'@kanal' yoki '-1001234567890' ni to'g'ri turga o'giradi."""
+    value = (value or "").strip()
+    if value.lstrip("-").isdigit():
+        return int(value)
+    return value
+
+
+def fmt(n: int) -> str:
+    return f"{int(n):,}".replace(",", " ")
+
+
+UZ_TZ = timezone(timedelta(hours=5))  # Toshkent vaqti
+
+
+def now_uz() -> str:
+    return datetime.now(UZ_TZ).strftime("%d.%m.%Y %H:%M")
+
+
+# ===================== ANIMATSIYALI (CUSTOM) EMOJI =====================
+# Admin botga animatsiyali emoji yuborsa, bot ularning ID sini emoji_ids.json ga saqlaydi.
+# Shundan keyin botning HAMMA xabarlaridagi mos emojilar avtomatik animatsiyali emojiga almashadi.
+EMOJI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji_ids.json")
+EMOJI_IDS: dict = {}      # {"✨": "5368324170671202286", ...}
+BTN_ICON_OK = True       # tugma ikonkalari (icon_custom_emoji_id) rad etilsa, avtomatik o'chadi
+EMOJI_OK = True           # Telegram rad etsa, avtomatik o'chadi (oddiy emojiga qaytadi)
+_FE0F = "\ufe0f"
+_EMOJI_RE = None
+_TAG_RE = re.compile(r"(<[^>]*>)")
+
+
+def _base(ch: str) -> str:
+    return ch.replace(_FE0F, "")
+
+
+def rebuild_emoji_re():
+    global _EMOJI_RE
+    keys = sorted(EMOJI_IDS, key=len, reverse=True)
+    _EMOJI_RE = re.compile("(" + "|".join(re.escape(k) for k in keys) + ")" + _FE0F + "?") if keys else None
+
+
+def load_emoji_ids():
+    global EMOJI_IDS
+    try:
+        with open(EMOJI_FILE, encoding="utf-8") as f:
+            EMOJI_IDS = {_base(k): str(v) for k, v in json.load(f).items()}
+    except FileNotFoundError:
+        EMOJI_IDS = {}
+    except Exception:
+        logging.warning("emoji_ids.json o'qilmadi", exc_info=True)
+        EMOJI_IDS = {}
+    rebuild_emoji_re()
+
+
+def save_emoji_ids():
+    with open(EMOJI_FILE, "w", encoding="utf-8") as f:
+        json.dump(EMOJI_IDS, f, ensure_ascii=False, indent=2)
+    rebuild_emoji_re()
+
+
+def _has_icons(rm) -> bool:
+    rows = getattr(rm, "inline_keyboard", None) or getattr(rm, "keyboard", None) or []
+    return any(getattr(b, "icon_custom_emoji_id", None) for row in rows for b in row)
+
+
+def _strip_icons(rm):
+    """Tugma ikonkalarini olib tashlab, emojini matnga qaytaradi."""
+    rev = {v: k for k, v in EMOJI_IDS.items()}
+
+    def fix(b):
+        icon = getattr(b, "icon_custom_emoji_id", None)
+        if not icon:
+            return b
+        return b.model_copy(update={"text": f"{rev.get(icon, '')} {b.text}".strip(), "icon_custom_emoji_id": None})
+
+    if hasattr(rm, "inline_keyboard"):
+        return rm.model_copy(update={"inline_keyboard": [[fix(b) for b in row] for row in rm.inline_keyboard]})
+    return rm.model_copy(update={"keyboard": [[fix(b) for b in row] for row in rm.keyboard]})
+
+
+def apply_custom_emoji(text: str) -> str:
+    if not _EMOJI_RE or "<tg-emoji" in text:
+        return text
+    parts = _TAG_RE.split(text)  # toq indekslar = HTML teglar
+    for i in range(0, len(parts), 2):
+        if parts[i]:
+            parts[i] = _EMOJI_RE.sub(
+                lambda m: f'<tg-emoji emoji-id="{EMOJI_IDS[_base(m.group(1))]}">{m.group(0)}</tg-emoji>',
+                parts[i],
+            )
+    return "".join(parts)
+
+
+class CustomEmojiMiddleware(BaseRequestMiddleware):
+    """HTML formatdagi barcha xabarlarda oddiy emojilarni animatsiyali emojiga almashtiradi."""
+
+    async def __call__(self, make_request, bot, method):
+        global EMOJI_OK, BTN_ICON_OK
+        originals = {}
+        if EMOJI_OK and _EMOJI_RE:
+            pm = getattr(method, "parse_mode", None)
+            html_mode = pm is not None and (not isinstance(pm, str) or pm.upper() == "HTML")
+            if html_mode:
+                for attr in ("text", "caption"):
+                    val = getattr(method, attr, None)
+                    if isinstance(val, str) and val:
+                        new = apply_custom_emoji(val)
+                        if new != val:
+                            originals[attr] = val
+                            setattr(method, attr, new)
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest:
+            rm = getattr(method, "reply_markup", None)
+            icons = rm is not None and _has_icons(rm)
+            if not originals and not icons:
+                raise
+            # Telegram animatsiyali emoji yoki tugma ikonkasini rad etdi -> oddiy ko'rinishga qaytamiz
+            for attr, val in originals.items():
+                setattr(method, attr, val)
+            if icons:
+                method.reply_markup = _strip_icons(rm)
+            result = await make_request(bot, method)
+            if originals:
+                EMOJI_OK = False
+            if icons:
+                BTN_ICON_OK = False
+            logging.warning("Animatsiyali emoji/tugma ikonkasi rad etildi, oddiy ko'rinishga qaytildi (bot egasida Premium bormi?)")
+            return result
+
+
+load_emoji_ids()
+bot.session.middleware(CustomEmojiMiddleware())
+
+
+# ===================== DATABASE =====================
+conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+conn.row_factory = sqlite3.Row
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA busy_timeout=30000")
+
+conn.execute('''CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    full_name TEXT,
+    balance INTEGER NOT NULL DEFAULT 0,
+    last_reset TEXT,
+    referred_by INTEGER,
+    total_referred INTEGER NOT NULL DEFAULT 0,
+    promocode_used INTEGER NOT NULL DEFAULT 0,
+    joined_date TEXT
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    service_key TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    link TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS topups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    photo_file_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS promocodes (
+    code TEXT PRIMARY KEY,
+    reward INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS promo_uses (
+    code TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    used_at TEXT NOT NULL,
+    PRIMARY KEY (code, user_id)
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS appeals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    text TEXT,
+    created_at TEXT NOT NULL
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)''')
+
+
+def _ensure_column(table: str, col: str, ddl: str):
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+_ensure_column("users", "game_tiyin", "INTEGER NOT NULL DEFAULT 0")
+_ensure_column("users", "game_day", "TEXT")
+_ensure_column("users", "game_wins", "INTEGER NOT NULL DEFAULT 0")
+_ensure_column("orders", "provider_order_id", "TEXT")
+_ensure_column("orders", "provider_cost", "INTEGER")
+conn.commit()
+
+
+def user_exists(user_id: int) -> bool:
+    return conn.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def ensure_user(user_id: int, username: str = "", full_name: str = "") -> int:
+    today = datetime.now().strftime("%Y-%m-%d")
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users(user_id, username, full_name, balance, last_reset, joined_date) VALUES(?,?,?,0,?,?)",
+            (user_id, username or "", full_name or "", today, today),
+        )
+        conn.execute("UPDATE users SET username=?, full_name=? WHERE user_id=?",
+                     (username or "", full_name or "", user_id))
+        row = conn.execute("SELECT balance FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return int(row["balance"] if row else 0)
+
+
+def get_balance(user_id: int) -> int:
+    row = conn.execute("SELECT balance FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return int(row["balance"] if row else 0)
+
+
+def add_balance(user_id: int, amount: int) -> None:
+    if amount <= 0:
+        raise ValueError("Miqdor musbat bo‘lishi kerak")
+    with conn:
+        conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount, user_id))
+
+
+def deduct_balance_if_sufficient(user_id: int, amount: int) -> bool:
+    """Faqat mablag' yetarli bo'lsa, atomik ravishda yechadi."""
+    if amount <= 0:
+        return False
+    with conn:
+        cur = conn.execute(
+            "UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?",
+            (amount, user_id, amount),
+        )
+        return cur.rowcount == 1
+
+
+def get_setting(key: str, default=None):
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+
+
+def game_reward_text(user_id: int) -> str:
+    """O'yinda g'alaba uchun bonus beradi (standart: 20 so'm) va xabarga qo'shiladigan qatorni qaytaradi."""
+    if GAME_WIN_REWARD_TIYIN <= 0:
+        return ""
+    today = datetime.now(UZ_TZ).strftime("%Y-%m-%d")
+    converted = 0
+    with conn:
+        row = conn.execute("SELECT game_tiyin, game_day, game_wins FROM users WHERE user_id=?", (user_id,)).fetchone()
+        if not row:
+            return ""
+        wins = row["game_wins"] if row["game_day"] == today else 0
+        if GAME_DAILY_LIMIT and wins >= GAME_DAILY_LIMIT:
+            return "\n\nℹ️ Bugungi o‘yin bonusi limiti tugadi. Ertaga yana davom eting!"
+        total = row["game_tiyin"] + GAME_WIN_REWARD_TIYIN
+        converted, rest = divmod(total, 100)
+        conn.execute(
+            "UPDATE users SET game_tiyin=?, game_day=?, game_wins=?, balance=balance+? WHERE user_id=?",
+            (rest, today, wins + 1, converted, user_id),
+        )
+    _r = GAME_WIN_REWARD_TIYIN / 100
+    _rtxt = fmt(int(_r)) if GAME_WIN_REWARD_TIYIN % 100 == 0 else f"{_r:.2f}"
+    line = f"\n\n🎁 Bonus: +{_rtxt} so‘m"
+    if converted:
+        line += f"\n💰 Balansga {converted} so‘m qo‘shildi!"
+    else:
+        line += f" (to‘plangan: {rest / 100:.2f} so‘m)"
+    return line
+
+
+# ===================== CONSTANTS =====================
+BTN_AI = "✨ AI Suhbatdosh"
+BTN_TEXT = "📝 Matn va Tarjima"
+BTN_ASSIST = "⚡️ Smart Asistent"
+BTN_IMG = "🎨 Rasm generatori"
+BTN_SMM = "📱 SMM Xizmatlari"
+BTN_BAL = "💳 Balans va Pul ishlash"
+BTN_GAMES = "🎮 Mini O'yinlar"
+BTN_PROMO = "🎁 Promokod"
+BTN_CONTACT = "📩 Admin bilan bog'lanish"
+BTN_ADMIN = "⚙️ Admin Panel"
+BTN_HOME = "🔙 Bosh Menyu"
+BTN_PREMIUM = "⭐ Telegram Premium"
+BTN_STORY = "👻 Ko‘rinmas hikoya"
+BTN_APPS = "📲 Ilovalar"
+BTN_DLGAMES = "📥 O‘yinlar"
+BTN_BACK = "⬅️ Ortga"
+BTN_NEWCHAT = "🧹 Yangi suhbat"
+BTN_AISEC = "🤖 Sun‘iy intellekt"
+BTN_PAGE2 = "➡️ 2-bo‘limga o‘tish"
+BTN_PAGE1 = "⬅️ 1-bo‘limga qaytish"
+BTN_PRANK = "😈 Prank"
+BTN_STARS = "⭐ Telegram Stars"
+BTN_NUMBERS = "📞 Raqam olish"
+BTN_IG, BTN_TG, BTN_YT = "📸 Instagram", "✈️ Telegram", "🔴 YouTube"
+BTN_TT = "🎵 TikTok"
+BTN_FREE = "🎁 Bepul sinov"
+BTN_DONAT = "🎮 O‘yin donati"
+FREE_TRIAL_PER_DAY = int(os.getenv("FREE_TRIAL_PER_DAY", "10"))  # kuniga nechta bepul buyurtma
+LEGACY_BUTTONS = {"✨ AI Suhbatdosh", "📝 Matn va Tarjima", "⚡️ Smart Asistent", "🎨 Rasm generatori", "📱 SMM Xizmatlari",
+                  "💳 Balans va Pul ishlash", "🎮 Mini O'yinlar", "📩 Admin bilan bog'lanish", "⚙️ Admin Panel",
+                  "⭐ Telegram Premium", "👻 Ko‘rinmas hikoya"}
+
+MAIN_MENU_TEXTS = {
+    BTN_AI, BTN_TEXT, BTN_ASSIST, BTN_IMG, BTN_SMM, BTN_BAL,
+    BTN_GAMES, BTN_PROMO, BTN_CONTACT, BTN_ADMIN, BTN_HOME, BTN_PREMIUM, BTN_STORY, BTN_APPS, BTN_DLGAMES, BTN_BACK, BTN_NEWCHAT, BTN_AISEC, BTN_PAGE2, BTN_PAGE1, BTN_PRANK, BTN_STARS, BTN_NUMBERS, BTN_TT, BTN_DONAT,
+    BTN_IG, BTN_TG, BTN_YT,
+}
+
+# Xizmatlar uzbek-seen.uz provayderidagi haqiqiy xizmatlardan tanlangan.
+# sid = provayderdagi xizmat raqami, rate = provayder narxi (so'm / 1000 ta). Sotuv narxi smm_price() da hisoblanadi.
+SMM_SERVICES = {
+    "tg_sub_cheap": {"network": "Telegram", "name": "👥 Obunachi — arzon (7 kun kafolat)", "sid": 1840, "rate": 1990, "min": 10, "max": 1000000, "ex": "tg_profile"},
+    "tg_sub_90": {"network": "Telegram", "name": "👥 Obunachi — 90 kun kafolat", "sid": 1843, "rate": 3490, "min": 500, "max": 100000, "ex": "tg_profile"},
+    "tg_sub_365": {"network": "Telegram", "name": "👥 Obunachi — 1 yil kafolat", "sid": 1797, "rate": 7999, "min": 100, "max": 50000, "ex": "tg_profile"},
+    "tg_sub_uz30": {"network": "Telegram", "name": "🇺🇿 O‘zbek obunachi — 30 kun", "sid": 1760, "rate": 13999, "min": 50, "max": 30000, "ex": "tg_profile"},
+    "tg_sub_uz90": {"network": "Telegram", "name": "🇺🇿 O‘zbek obunachi — 90 kun", "sid": 1762, "rate": 29999, "min": 50, "max": 30000, "ex": "tg_profile"},
+    "tg_sub_uzhq": {"network": "Telegram", "name": "🇺🇿 O‘zbek obunachi — 100% sifatli", "sid": 1030, "rate": 85000, "min": 400, "max": 50000, "ex": "tg_profile"},
+    "tg_prem_15": {"network": "Telegram", "name": "⭐ Premium obunachi — 15 kun", "sid": 1849, "rate": 32039, "min": 500, "max": 50000, "ex": "tg_profile"},
+    "tg_prem_30": {"network": "Telegram", "name": "⭐ Premium obunachi — 30 kun", "sid": 1724, "rate": 78890, "min": 500, "max": 300000, "ex": "tg_profile"},
+    "tg_bot_start": {"network": "Telegram", "name": "🤖 Botga START (obunachi)", "sid": 1452, "rate": 6000, "min": 100, "max": 10000, "ex": "tg_bot"},
+    "tg_views": {"network": "Telegram", "name": "👁 Post ko‘rishlar — arzon", "sid": 1753, "rate": 17, "min": 10, "max": 500000, "ex": "tg_post"},
+    "tg_views_fast": {"network": "Telegram", "name": "⚡ Post ko‘rishlar — tezkor", "sid": 1825, "rate": 55, "min": 10, "max": 1000000, "ex": "tg_post"},
+    "tg_views_uz": {"network": "Telegram", "name": "🇺🇿 Post ko‘rishlar — O‘zbekiston", "sid": 1123, "rate": 805, "min": 50, "max": 50000, "ex": "tg_post"},
+    "tg_react_mix": {"network": "Telegram", "name": "🔥 Aralash reaksiyalar (tezkor)", "sid": 1845, "rate": 725, "min": 10, "max": 1000000, "ex": "tg_post"},
+    "tg_react_prem": {"network": "Telegram", "name": "🌟 Premium reaksiyalar", "sid": 7, "rate": 1449, "min": 50, "max": 1000000, "ex": "tg_post"},
+    "tg_react_like": {"network": "Telegram", "name": "👍 Layk reaksiyasi", "sid": 1023, "rate": 1449, "min": 10, "max": 1000000, "ex": "tg_post"},
+    "tg_shares": {"network": "Telegram", "name": "↗️ Post ulashishlar", "sid": 1047, "rate": 483, "min": 10, "max": 1000000, "ex": "tg_post"},
+    "tg_poll": {"network": "Telegram", "name": "📊 So‘rovnoma ovozlari", "sid": 1852, "rate": 1990, "min": 1, "max": 50000, "ex": "tg_post"},
+    "tg_story": {"network": "Telegram", "name": "📖 Hikoya ko‘rishlar", "sid": 1284, "rate": 1449, "min": 10, "max": 5000, "ex": "tg_post"},
+    "ig_followers_uz": {"network": "Instagram", "name": "🇺🇿 O‘zbek obunachi", "sid": 1850, "rate": 64990, "min": 300, "max": 20000, "ex": "ig_profile"},
+    "ig_like_cheap": {"network": "Instagram", "name": "💜 Layk — eng arzon", "sid": 1702, "rate": 1127, "min": 100, "max": 1000000, "ex": "ig_post"},
+    "ig_like_fast": {"network": "Instagram", "name": "💞 Layk — tezkor", "sid": 1629, "rate": 1771, "min": 10, "max": 500000, "ex": "ig_post"},
+    "ig_like_guar": {"network": "Instagram", "name": "💝 Layk — kafolatli", "sid": 1576, "rate": 4058, "min": 10, "max": 200000, "ex": "ig_post"},
+    "ig_views": {"network": "Instagram", "name": "👁 Reels/video ko‘rishlar", "sid": 1848, "rate": 17, "min": 100, "max": 1000000, "ex": "ig_post"},
+    "ig_story": {"network": "Instagram", "name": "👀 Hikoya ko‘rishlar", "sid": 1846, "rate": 1353, "min": 10, "max": 300000, "ex": "ig_profile"},
+    "ig_reach": {"network": "Instagram", "name": "📈 Qamrov (oxvat)", "sid": 1750, "rate": 722, "min": 10, "max": 1000000, "ex": "ig_post"},
+    "ig_reach_fast": {"network": "Instagram", "name": "📈 Qamrov — tezkor", "sid": 1644, "rate": 899, "min": 100, "max": 200000, "ex": "ig_post"},
+    "ig_saves": {"network": "Instagram", "name": "🔖 Saqlashlar", "sid": 1749, "rate": 38.64, "min": 10, "max": 100000, "ex": "ig_post"},
+    "ig_shares": {"network": "Instagram", "name": "↗️ Ulashishlar", "sid": 1441, "rate": 200, "min": 100, "max": 1000000, "ex": "ig_post"},
+    "ig_comments": {"network": "Instagram", "name": "💬 Emoji izohlar", "sid": 214, "rate": 38640, "min": 20, "max": 100000, "ex": "ig_post"},
+    "yt_views": {"network": "YouTube", "name": "▶️ Ko‘rishlar", "sid": 1429, "rate": 8855, "min": 100, "max": 1000000, "ex": "yt_video"},
+    "yt_subs": {"network": "YouTube", "name": "🔴 Obunachi", "sid": 1636, "rate": 35420, "min": 10, "max": 20000, "ex": "yt_channel"},
+    "yt_likes": {"network": "YouTube", "name": "👍 Layk (30 kun kafolat)", "sid": 1583, "rate": 9467, "min": 10, "max": 100000, "ex": "yt_video"},
+    "yt_live15": {"network": "YouTube", "name": "🎥 Jonli efir — 15 daqiqa", "sid": 1005, "rate": 9660, "min": 50, "max": 10000, "ex": "yt_video"},
+    "yt_live60": {"network": "YouTube", "name": "🎥 Jonli efir — 60 daqiqa", "sid": 1008, "rate": 38640, "min": 50, "max": 10000, "ex": "yt_video"},
+    "tt_followers": {"network": "TikTok", "name": "👤 Obunachi — arzon", "sid": 1839, "rate": 18288, "min": 10, "max": 1000000, "ex": "tt_profile"},
+    "tt_followers_guar": {"network": "TikTok", "name": "👤 Obunachi — 30 kun kafolat", "sid": 1835, "rate": 35501, "min": 10, "max": 100000, "ex": "tt_profile"},
+    "tt_likes": {"network": "TikTok", "name": "❤️ Layk — eng arzon", "sid": 1743, "rate": 7788, "min": 10, "max": 1000000, "ex": "tt_video"},
+    "tt_likes_guar": {"network": "TikTok", "name": "❤️ Layk — 360 kun kafolat", "sid": 1746, "rate": 9499, "min": 10, "max": 1000000, "ex": "tt_video"},
+    "tt_views": {"network": "TikTok", "name": "👁 Ko‘rishlar — arzon", "sid": 1828, "rate": 70, "min": 100, "max": 1000000, "ex": "tt_video"},
+    "tt_views_fast": {"network": "TikTok", "name": "⚡ Ko‘rishlar — tezkor", "sid": 1829, "rate": 133, "min": 100, "max": 1000000, "ex": "tt_video"},
+    "free_tg_views": {"network": "Bepul", "link_net": "Telegram", "free": True, "name": "🎁 Telegram • 👁 Sifatli ko‘rishlar", "sid": 1831, "rate": 0, "min": 10, "max": 50, "ex": "tg_post"},
+    "free_tg_react": {"network": "Bepul", "link_net": "Telegram", "free": True, "name": "🎁 Telegram • 🔥 Aralash reaksiyalar", "sid": 1803, "rate": 0, "min": 10, "max": 50, "ex": "tg_post"},
+    "free_tg_prem_react": {"network": "Bepul", "link_net": "Telegram", "free": True, "name": "🎁 Telegram • 🌟 Premium reaksiya", "sid": 1832, "rate": 0, "min": 10, "max": 10, "ex": "tg_post"},
+    "free_tg_shares": {"network": "Bepul", "link_net": "Telegram", "free": True, "name": "🎁 Telegram • ↗️ Post ulashish", "sid": 1847, "rate": 0, "min": 10, "max": 25, "ex": "tg_post"},
+    "free_tg_sub": {"network": "Bepul", "link_net": "Telegram", "free": True, "name": "🎁 Telegram • 👥 Obunachi", "sid": 1381, "rate": 0, "min": 10, "max": 15, "ex": "tg_profile"},
+    "free_ig_views": {"network": "Bepul", "link_net": "Instagram", "free": True, "name": "🎁 Instagram • 👁 Reels ko‘rishlar", "sid": 1809, "rate": 0, "min": 100, "max": 350, "ex": "ig_post"},
+    "free_ig_like": {"network": "Bepul", "link_net": "Instagram", "free": True, "name": "🎁 Instagram • 💜 Layk", "sid": 1810, "rate": 0, "min": 10, "max": 50, "ex": "ig_post"},
+    "tt_live15": {"network": "TikTok", "name": "🎥 Jonli efir — 15 daqiqa", "sid": 1080, "rate": 8050, "min": 50, "max": 100000, "ex": "tt_profile"},
+}
+for _k, _v in SMM_SERVICES.items():
+    _v["key"] = _k
+
+# Tarjima tillari: kod -> (tugma matni, tilning inglizcha nomi)
+LANGS = {
+    "ru": ("🇷🇺 Rus tili", "Russian"),
+    "en": ("🇬🇧 Ingliz tili", "English"),
+    "zh": ("🇨🇳 Xitoy tili", "Chinese (Simplified)"),
+    "uz": ("🇺🇿 O‘zbek tili", "Uzbek (Latin script)"),
+    "tr": ("🇹🇷 Turk tili", "Turkish"),
+    "ar": ("🇸🇦 Arab tili", "Arabic"),
+}
+
+# Smart Asistent rejimlari: kod -> (tugma, tavsif, system prompt)
+ASSIST_MODES = {
+    "code": (
+        "💻 Kod yozish",
+        "Qaysi tilda va nima ishlaydigan kod kerak? Xato bo‘lsa, kodni ham tashlang.",
+        "Siz tajribali dasturchi yordamchisiz. Toza, ishlaydigan kod yozing, kod bloklarida bering va qisqa izoh qo‘shing. Xatolarni topib tuzating. Asosan o‘zbek tilida tushuntiring.",
+    ),
+    "plan": (
+        "🗓 Reja tuzish",
+        "Qaysi maqsad uchun reja kerak? (masalan: haftalik o‘qish rejasi, sport, loyiha)",
+        "Siz reja tuzuvchi yordamchisiz. Aniq, bosqichma-bosqich, muddatlari bilan amaliy reja tuzing. O‘zbek tilida javob bering.",
+    ),
+    "study": (
+        "📚 O‘qish va o‘rganish",
+        "Qaysi mavzuni tushuntirib beray? Savol yoki mavzuni yozing.",
+        "Siz sabrli o‘qituvchisiz. Mavzuni oddiy tilda, misollar bilan tushuntiring va oxirida qisqa xulosa bering. O‘zbek tilida javob bering.",
+    ),
+    "write": (
+        "✍️ Matn yozish",
+        "Qanday matn kerak? (maqola, post, ariza, tabrik...) Mavzu va uslubini yozing.",
+        "Siz professional yozuvchisiz. So‘ralgan matnni chiroyli, ravon va maqsadga mos yozing. O‘zbek tilida javob bering.",
+    ),
+    "biz": (
+        "💼 Biznes g‘oya",
+        "Qaysi soha yoki byudjet bo‘yicha biznes g‘oya kerak?",
+        "Siz biznes maslahatchisiz. Real, O‘zbekiston sharoitiga mos g‘oyalar va boshlash qadamlarini bering. O‘zbek tilida javob bering.",
+    ),
+    "any": (
+        "🧩 Boshqa vazifa",
+        "Vazifangizni yozing, birgalikda hal qilamiz.",
+        "Siz amaliy vazifalarni bosqichma-bosqich hal qiladigan aqlli yordamchisiz. Asosan o‘zbek tilida javob bering.",
+    ),
+}
+
+
+# ===================== RANGLI TUGMALAR (ko'k = primary, yashil = success) =====================
+STYLE_BLUE, STYLE_GREEN = "primary", "success"
+_GREEN_CB = ("topup_hamyon", "hmamt:", "hmchk:", "confirm_dn", "dn_p:", "numbuy", "numsms:", "confirm_stars", "stars:", "topup_click", "clickamt:", "cat_get:", "cat_add:", "promo_enter", "confirm_smm", "confirm_prem", "topup_start", "topup_ok", "ai_clear", "g:", "coin:", "admin_add_balance", "admin_promo_add")
+_NO_STYLE_CB = ("hmcancel:", "cancel_dn", "nav_back_cb", "nav_home_cb", "numcancel", "numnoop", "cancel_stars", "cat_cancel", "cancel_smm", "cancel_prem", "topup_no")
+_GREEN_TXT = {BTN_SMM, BTN_BAL, BTN_GAMES, BTN_PROMO, BTN_ADMIN, BTN_PREMIUM}
+
+
+def IB(text, callback_data=None, style="auto", **kw):
+    """Inline tugma: avtomatik ko'k yoki yashil rang."""
+    if style == "auto":
+        cb = callback_data or ""
+        if cb.startswith(_NO_STYLE_CB):
+            style = None
+        elif cb.startswith(_GREEN_CB):
+            style = STYLE_GREEN
+        else:
+            style = STYLE_BLUE
+    extra = {}
+    if BTN_ICON_OK and EMOJI_OK and _EMOJI_RE is not None and text:
+        m = _EMOJI_RE.match(text)
+        if m:
+            icon = EMOJI_IDS.get(_base(m.group(1)))
+            rest = text[m.end():].lstrip()
+            if icon and rest:  # emoji matndan olinadi va tugma ikonkasi bo'ladi
+                text = rest
+                extra["icon_custom_emoji_id"] = icon
+    return InlineKeyboardButton(text=text, callback_data=callback_data, style=style, **extra, **kw)
+
+
+def KB(text, style="auto"):
+    """Pastki (reply) menyu tugmasi: ko'k yoki yashil."""
+    if style == "auto":
+        if text in (BTN_HOME, BTN_BACK, BTN_NEWCHAT, BTN_PAGE1):
+            style = None
+        else:
+            style = STYLE_GREEN if text in _GREEN_TXT else STYLE_BLUE
+    return KeyboardButton(text=text, style=style)
+
+
+MODERN_STYLE = (
+    "Uslub: zamonaviy, samimiy va tabiiy gapiring — xuddi aqlli do‘stdek. "
+    "Qisqa abzatslar, o‘rinli emojilar (1–3 ta), quruq rasmiy iboralardan qoching. "
+    "Foydalanuvchi «sen» desa «sen», «siz» desa «siz» deb murojaat qiling. "
+    "Javobni foydalanuvchi yozgan tilda bering (asosan o‘zbekcha)."
+)
+
+BOT_DESCRIPTION = (
+    "⚡️ VerixUz — aqlli yordamchi va xizmatlar platformasi\n\n"
+    "🤖 Sun‘iy intellekt — AI suhbat, tarjima, rasm, smart asistent\n"
+    "📱 SMM — Instagram, Telegram, YouTube, TikTok\n"
+    "⭐ Telegram Premium — 3, 6 va 12 oylik\n"
+    "👻 Ko‘rinmas hikoya — bepul\n"
+    "🎮 Mini o‘yinlar + bonus • 💳 Avto-balans • 👥 Referal\n"
+    "⭐ Stars • 🎮 Donat • 📞 Raqam • 📲 Ilovalar • 📥 O‘yinlar • 😈 Prank\n\n"
+    "Boshlash uchun /start ni bosing 👇"
+)
+
+
+class BotStates(StatesGroup):
+    ai_chat = State()
+    translate = State()
+    assistant = State()
+    smm_amount = State()
+    smm_link = State()
+    topup_amount = State()
+    receipt_photo = State()
+    promo = State()
+    contact = State()
+    game_guess = State()
+    game_math = State()
+    admin_add_user = State()
+    admin_add_amount = State()
+    admin_broadcast = State()
+    admin_promo_code = State()
+    premium_user = State()
+    story_user = State()
+    cat_name = State()
+    cat_desc = State()
+    cat_file = State()
+    cat_delete = State()
+    cat_browse = State()
+    click_amount = State()
+    stars_custom = State()
+    stars_user = State()
+    donat_pid = State()
+    donat_zone = State()
+    sub_link = State()
+    hamyon_amount = State()
+    admin_promo_reward = State()
+
+
+# ===================== KEYBOARDS =====================
+def main_menu(user_id: int):
+    rows = [
+        [KB(text=BTN_AISEC)],
+        [KB(text=BTN_SMM), KB(text=BTN_PREMIUM)],
+        [KB(text=BTN_BAL), KB(text=BTN_GAMES)],
+        [KB(text=BTN_STORY), KB(text=BTN_PROMO)],
+        [KB(text=BTN_CONTACT)],
+    ]
+    if user_id == ADMIN_ID:
+        rows.append([KB(text=BTN_ADMIN)])
+    rows.append([KB(text=BTN_PAGE2)])  # eng pastda
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, input_field_placeholder="👇 Bo‘limni tanlang")
+
+
+def smm_menu():
+    return ReplyKeyboardMarkup(keyboard=[
+        [KB(text=BTN_IG), KB(text=BTN_TG)],
+        [KB(text=BTN_YT), KB(text=BTN_TT)],
+        [KB(text=BTN_FREE)],
+        [KB(text=BTN_HOME)],
+    ], resize_keyboard=True, input_field_placeholder="Platformani tanlang")
+
+
+def service_keyboard(network: str):
+    rows = []
+    for key, s in SMM_SERVICES.items():
+        if s["network"] == network:
+            rows.append([IB(
+                text=(f"{s['name']} • {fmt(s['min'])}–{fmt(s['max'])} ta — BEPUL" if s.get("free")
+              else f"{s['name']} • {fmt(smm_q0(s))} ta — {fmt(smm_price(s, smm_q0(s)))} so‘m"),
+                callback_data=f"smm:{key}",
+            )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def lang_keyboard():
+    btns = [IB(text=v[0], callback_data=f"tr:{k}") for k, v in LANGS.items()]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
+
+
+def change_lang_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="🔄 Tilni o‘zgartirish", callback_data="tr_change")]
+    ])
+
+
+def assist_keyboard():
+    btns = [IB(text=v[0], callback_data=f"as:{k}") for k, v in ASSIST_MODES.items()]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
+
+
+def change_mode_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="🔁 Rejimni almashtirish", callback_data="as_change")]
+    ])
+
+
+def ai_chat_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="🧹 Yangi suhbat", callback_data="ai_clear")]
+    ])
+
+
+def games_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="🔢 Son topish", callback_data="g:guess"),
+         IB(text="✊ Tosh-qaychi-qog‘oz", callback_data="g:rps")],
+        [IB(text="🎲 Zar tashlash", callback_data="g:dice"),
+         IB(text="🪙 Tanga", callback_data="g:coin")],
+        [IB(text="🧠 Matematik viktorina", callback_data="g:math")],
+    ])
+
+
+def games_back_kb(replay: str | None = None):
+    rows = []
+    if replay:
+        rows.append([IB(text="🔁 Yana o‘ynash", callback_data=f"g:{replay}")])
+    rows.append([IB(text="🎮 O‘yinlar ro‘yxati", callback_data="g:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ===================== OPENROUTER AI =====================
+async def get_session():
+    global http_session
+    if http_session is None or http_session.closed:
+        http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+    return http_session
+
+
+async def get_ai_response(prompt: str, system_instruction: str = "", history: list | None = None) -> str:
+    if not OPENROUTER_API_KEY:
+        return "⚠️ OpenRouter API kaliti sozlanmagan. .env fayliga OPENROUTER_API_KEY ni yozing."
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://localhost",
+        "X-Title": "VerixUz Bot",
+    }
+    messages = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": prompt})
+    payload = {"model": OPENROUTER_MODEL, "messages": messages, "temperature": 0.7, "max_tokens": 1500}
+    try:
+        session = await get_session()
+        async with session.post(url, headers=headers, json=payload) as resp:
+            data = await resp.json(content_type=None)
+            if resp.status != 200:
+                logging.error("OpenRouter %s: %s", resp.status, str(data)[:1000])
+                return "🌐 AI xizmatida xatolik. API kaliti, model nomi va hisobdagi limitni tekshiring."
+            return data["choices"][0]["message"]["content"].strip()
+    except Exception:
+        logging.exception("OpenRouter so‘rovi bajarilmadi")
+        return "🌐 Kechirasiz, hozir AI javob bera olmadi. Birozdan keyin urinib ko‘ring."
+
+
+async def send_long_text(message: types.Message, text: str, reply_markup=None):
+    # parse_mode=None: AI matnidagi < > & belgilari Telegram HTML'ni buzmasligi uchun
+    text = text or "Javob bo‘sh qaytdi."
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
+    for idx, chunk in enumerate(chunks):
+        last = idx == len(chunks) - 1
+        await message.answer(chunk, parse_mode=None, reply_markup=reply_markup if last else None)
+
+
+async def send_welcome_animation(message: types.Message):
+    """Kirganda harakatlanuvchi stiker (yoki animatsiyali emoji) yuboradi."""
+    try:
+        if WELCOME_STICKER:
+            await message.answer_sticker(WELCOME_STICKER)
+        else:
+            await message.answer("👋")  # faqat emoji bo'lsa, Telegram uni katta va animatsiyali ko'rsatadi
+    except Exception:
+        logging.warning("Salomlashuv animatsiyasi yuborilmadi", exc_info=True)
+
+
+async def send_banner(message: types.Message, caption: str, reply_markup=None):
+    """Banner rasm + izoh yuboradi; rasm bo'lmasa oddiy matn."""
+    global BANNER_FILE_ID
+    try:
+        if BANNER_FILE_ID:
+            await message.answer_photo(BANNER_FILE_ID, caption=caption, reply_markup=reply_markup)
+            return
+        if os.path.exists(BANNER_PATH):
+            sent = await message.answer_photo(FSInputFile(BANNER_PATH), caption=caption, reply_markup=reply_markup)
+            BANNER_FILE_ID = sent.photo[-1].file_id
+            return
+    except Exception:
+        logging.warning("Banner yuborilmadi", exc_info=True)
+    await message.answer(caption, reply_markup=reply_markup)
+
+
+async def notify_channel(channel: str, text: str, **kw):
+    """Kanalga yuboradi; bo'lmasa adminga. Muvaffaqiyatli manzilni qaytaradi (yoki None)."""
+    targets = []
+    if channel:
+        targets.append(chat_target(channel))
+    if ADMIN_ID:
+        targets.append(ADMIN_ID)
+    for t in targets:
+        try:
+            await bot.send_message(t, text, **kw)
+            return t
+        except Exception:
+            logging.warning("Xabar %s ga yuborilmadi", t, exc_info=True)
+    return None
+
+
+async def setup_bot_profile():
+    """Bot tavsifi va buyruqlarini avtomatik o'rnatadi."""
+    try:
+        await bot.set_my_description(BOT_DESCRIPTION)
+        await bot.set_my_short_description("🤖 AI • 🌐 Tarjima • 📱 SMM • 🎮 O‘yinlar")
+        await bot.set_my_commands([
+            BotCommand(command="start", description="🚀 Botni ishga tushirish"),
+            BotCommand(command="menu", description="🏠 Bosh menyu"),
+        ])
+    except Exception:
+        logging.warning("Bot profilini o'rnatib bo'lmadi", exc_info=True)
+
+
+# ===================== START / MENU =====================
+@dp.message(CommandStart())
+async def start_cmd(message: types.Message, state: FSMContext, command: CommandObject):
+    await state.clear()
+    user = message.from_user
+    is_new = not user_exists(user.id)
+    balance = ensure_user(user.id, user.username or "", user.full_name or "")
+
+    # Referal faqat YANGI foydalanuvchi uchun hisoblanadi
+    args = (command.args or "").strip()
+    referrer_to_notify = None
+    if is_new and args.startswith("ref_") and args[4:].isdigit():
+        referrer = int(args[4:])
+        if referrer != user.id and user_exists(referrer):
+            with conn:
+                conn.execute("UPDATE users SET referred_by=? WHERE user_id=?", (referrer, user.id))
+                conn.execute(
+                    "UPDATE users SET balance=balance+?, total_referred=total_referred+1 WHERE user_id=?",
+                    (REFERRAL_BONUS, referrer),
+                )
+            referrer_to_notify = referrer
+    if referrer_to_notify:
+        try:
+            await bot.send_message(referrer_to_notify, f"🎉 Taklifingiz uchun {fmt(REFERRAL_BONUS)} so‘m bonus berildi!")
+        except Exception:
+            pass
+
+    caption = (
+        f"✨ <b>Salom, {html.escape((user.first_name or '').strip() or 'do‘st')}!</b> VerixUz’ga xush kelibsiz\n\n"
+        "⚡️ <b>Aqlli yordamchi va xizmatlar platformasi</b> — 24/7 avtomatik\n"
+        "━━━━━━━━━━━━━━━\n"
+        "🤖 <b>Sun‘iy intellekt</b> — AI suhbat, tarjima, rasm yaratish, smart asistent\n"
+        "📱 <b>SMM</b> — Instagram • Telegram • YouTube • TikTok\n"
+        "⭐ <b>Telegram Premium</b> — 3, 6 va 12 oylik\n"
+        "👻 <b>Ko‘rinmas hikoya</b> — bepul\n"
+        "🎮 <b>Mini o‘yinlar</b> — yuting va bonus oling\n"
+        "💳 <b>Balans</b> — avto-to‘ldirish, referal, promokod\n"
+        "━━━━━━━━━━━━━━━\n"
+        "📂 <b>2-bo‘lim:</b> ⭐ Stars • 🎮 Donat • 📞 Raqam • 📲 Ilovalar • 📥 O‘yinlar • 😈 Prank\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"💰 Balansingiz: <b>{fmt(balance)} so‘m</b>\n"
+        "👇 Bo‘limni tanlang"
+    )
+    if user.id != ADMIN_ID and conn.execute("SELECT 1 FROM subs LIMIT 1").fetchone():
+        missing = await subs_missing(user.id)
+        if missing:
+            await send_sub_gate(message, missing)
+            return
+    await send_welcome_animation(message)
+    await send_banner(message, caption, main_menu(user.id))
+
+
+@dp.message(Command("menu"))
+@dp.message(F.text == BTN_HOME)
+async def back_to_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🏠 <b>Bosh menyu</b>\nBo‘limni tanlang 👇", reply_markup=main_menu(message.from_user.id))
+
+
+# ===================== NAVIGATSIYA: pastki menyu + «Ortga» =====================
+# Inline (xabar ichidagi) tugmalar avtomatik pastki menyu tugmalariga aylantiriladi,
+# har bir menyuga «⬅️ Ortga» va «🔙 Bosh Menyu» qo'shiladi.
+NAV_MENU: dict = {}        # {user_id: {tugma_matni: callback_data}}
+NAV_HIST: dict = {}        # {user_id: [ekranlar tarixi]}
+NAV_PENDING: dict = {}     # joriy yangilanishda ko'rsatilgan yangi ekran
+NAV_LAST_TEXT: dict = {}   # oxirgi oddiy matn (yozish bosqichlari uchun)
+NAV_SUPPRESS: set = set()  # «Ortga» ishlayotganda yozuv qilmaslik
+NAV_MAX = 25
+# Bu bo'limlarning tugmalari xabar ichida (ekranda) qoladi va «Ortga» qatori qo'shiladi:
+_INLINE_SCREEN_CB = ("smm:", "smmq:", "confirm_smm", "cancel_smm", "stars", "confirm_stars", "cancel_stars", "num", "mynum:", "dn_", "confirm_dn", "cancel_dn", "hm")
+_KEEP_INLINE_CB = ("sub_del:", "sub_check", "topup_ok:", "topup_no:", "cat_del:", "cat_delok:", "cat_cancel", "promo_del:", "promo_ann:", "promo_enter", "cat_get:")
+
+
+def nav_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KB(text=BTN_BACK), KB(text=BTN_HOME)]],
+        resize_keyboard=True, input_field_placeholder="✍️ Yozing...",
+    )
+
+
+def ai_nav_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KB(text=BTN_NEWCHAT)], [KB(text=BTN_BACK), KB(text=BTN_HOME)]],
+        resize_keyboard=True, input_field_placeholder="✍️ Savolingizni yozing...",
+    )
+
+
+def _is_inline_screen(rm) -> bool:
+    for row in rm.inline_keyboard:
+        for b in row:
+            if (b.callback_data or "").startswith(_INLINE_SCREEN_CB):
+                return True
+    return False
+
+
+def _add_nav_row(rm):
+    rows = rm.inline_keyboard
+    if rows and rows[-1] and rows[-1][0].callback_data == "nav_back_cb":
+        return
+    rows.append([IB(text=BTN_BACK, callback_data="nav_back_cb"), IB(text=BTN_HOME, callback_data="nav_home_cb")])
+
+
+def _keep_inline(rm) -> bool:
+    for row in rm.inline_keyboard:
+        for b in row:
+            if not b.callback_data or b.callback_data.startswith(_KEEP_INLINE_CB):
+                return True
+    return False
+
+
+def inline_to_reply(rm):
+    rows, mapping = [], {}
+    for row in rm.inline_keyboard:
+        out = []
+        for b in row:
+            mapping[b.text] = b.callback_data
+            icon = getattr(b, "icon_custom_emoji_id", None)
+            extra = {"icon_custom_emoji_id": icon} if icon else {}
+            out.append(KeyboardButton(text=b.text, style=getattr(b, "style", None), **extra))
+        rows.append(out)
+    rows.append([KB(text=BTN_BACK), KB(text=BTN_HOME)])
+    kb = ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, input_field_placeholder="👇 Tanlang")
+    return kb, mapping
+
+
+def _is_main_menu_kb(rm) -> bool:
+    try:
+        return rm.keyboard[0][0].text == BTN_AISEC
+    except Exception:
+        return False
+
+
+class NavKeyboardMiddleware(BaseRequestMiddleware):
+    """Chiquvchi xabarlardagi inline tugmalarni pastki menyuga aylantiradi."""
+
+    async def __call__(self, make_request, bot, method):
+        try:
+            self._prepare(method)
+        except Exception:
+            logging.exception("Navigatsiya: tugmalarni aylantirib bo'lmadi")
+        return await make_request(bot, method)
+
+    def _prepare(self, method):
+        name = type(method).__name__
+        if name in ("EditMessageText", "EditMessageReplyMarkup"):
+            rm = getattr(method, "reply_markup", None)
+            if isinstance(rm, InlineKeyboardMarkup) and _is_inline_screen(rm):
+                _add_nav_row(rm)
+            return
+        if not name.startswith("Send"):
+            return
+        chat_id = getattr(method, "chat_id", None)
+        if not isinstance(chat_id, int) or chat_id <= 0 or chat_id in NAV_SUPPRESS:
+            return
+        rm = getattr(method, "reply_markup", None)
+        text = getattr(method, "text", None) or getattr(method, "caption", None)
+        if isinstance(rm, InlineKeyboardMarkup):
+            if _is_inline_screen(rm):
+                _add_nav_row(rm)
+                NAV_PENDING[chat_id] = {"text": text or "👇", "kb": rm, "map": {}}
+                return
+            if _keep_inline(rm):
+                return
+            kb, mapping = inline_to_reply(rm)
+            method.reply_markup = kb
+            NAV_MENU[chat_id] = mapping
+            NAV_PENDING[chat_id] = {"text": text or "👇", "kb": kb, "map": mapping}
+        elif isinstance(rm, ReplyKeyboardMarkup):
+            if NAV_PENDING.get(chat_id, {}).get("kb") is rm:
+                return  # qayta urinish (xuddi shu klaviatura)
+            if _is_main_menu_kb(rm):
+                NAV_MENU[chat_id] = {}
+                NAV_PENDING[chat_id] = {"home": True}
+            else:
+                NAV_MENU[chat_id] = {}
+                NAV_PENDING[chat_id] = {"text": text or "👇", "kb": rm, "map": {}}
+        elif rm is None and name == "SendMessage" and isinstance(text, str):
+            NAV_LAST_TEXT[chat_id] = text
+
+
+def _top_level_buttons() -> set:
+    return {BTN_AISEC, BTN_SMM, BTN_BAL, BTN_GAMES, BTN_PROMO, BTN_CONTACT,
+            BTN_ADMIN, BTN_PREMIUM, BTN_STORY, BTN_PAGE2}
+
+
+class NavTrackMiddleware(BaseMiddleware):
+    """Ekranlar tarixini yuritadi («Ortga» uchun)."""
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        uid = user.id if user else None
+        if uid is not None:
+            NAV_PENDING.pop(uid, None)
+            NAV_LAST_TEXT.pop(uid, None)
+            if isinstance(event, types.Message) and event.text in _top_level_buttons():
+                NAV_HIST[uid] = []
+                NAV_MENU[uid] = {}
+        result = await handler(event, data)
+        if uid is not None:
+            try:
+                await self._finalize(uid, event, data)
+            except Exception:
+                logging.exception("Navigatsiya yozuvi saqlanmadi")
+        return result
+
+    async def _finalize(self, uid, event, data):
+        pend = NAV_PENDING.pop(uid, None)
+        last = NAV_LAST_TEXT.pop(uid, None)
+        if isinstance(event, types.Message) and event.text == BTN_BACK:
+            return
+        if isinstance(event, types.CallbackQuery) and event.data == "nav_back_cb":
+            return
+        state = data.get("state")
+        st = await state.get_state() if state else None
+        hist = NAV_HIST.setdefault(uid, [])
+        if pend:
+            if pend.get("home"):
+                NAV_HIST[uid] = []
+                NAV_MENU[uid] = {}
+                return
+            d = copy.deepcopy(await state.get_data()) if state else {}
+            entry = {"text": pend["text"], "kb": pend["kb"], "map": pend["map"], "state": st, "data": d}
+            if hist and hist[-1]["state"] == st and hist[-1]["map"] and set(hist[-1]["map"]) == set(pend["map"]):
+                hist[-1] = entry
+            else:
+                hist.append(entry)
+        else:
+            if st is None:
+                return
+            top_state = hist[-1]["state"] if hist else None
+            if st != top_state:
+                d = copy.deepcopy(await state.get_data()) if state else {}
+                hist.append({"text": last or "✍️ Davom eting", "kb": None, "map": {}, "state": st, "data": d})
+        del hist[:-NAV_MAX]
+
+
+class _MsgProxy:
+    """Callback handlerlari pastki menyu tugmasidan chaqirilganda: edit_* -> yangi xabar."""
+
+    def __init__(self, msg):
+        self._m = msg
+
+    def __getattr__(self, name):
+        return getattr(self._m, name)
+
+    async def edit_text(self, text, reply_markup=None, **kw):
+        return await self._m.answer(text, reply_markup=reply_markup, **kw)
+
+    async def edit_caption(self, *a, **k):
+        return None
+
+    async def edit_reply_markup(self, *a, **k):
+        return None
+
+    async def delete(self, *a, **k):
+        return None
+
+
+class _FakeCb:
+    def __init__(self, message, data):
+        self.message = _MsgProxy(message)
+        self.from_user = message.from_user
+        self.data = data
+        self.id = "nav"
+
+    async def answer(self, text=None, show_alert=False, **kw):
+        if text and show_alert:
+            await self.message.answer(text)
+
+
+_CB_TABLE = [
+    ("tr_change", "translate_change"), ("tr:", "translate_lang_chosen"),
+    ("as_change", "assistant_change"), ("as:", "assistant_mode_chosen"),
+    ("ai_clear", "ai_clear"),
+    ("smmq:", "smm_quick_amount"), ("smm:", "smm_service_chosen"),
+    ("confirm_smm", "confirm_smm"), ("cancel_smm", "cancel_smm"),
+    ("prem:", "premium_chosen"), ("confirm_prem", "confirm_prem"), ("cancel_prem", "cancel_prem"),
+    ("topup_start", "topup_start"), ("topup_click", "topup_click_start"), ("clickamt:", "click_amount_chosen"),
+    ("ref_link", "referral_link"),
+    ("g:menu", "games_menu_cb"), ("g:guess", "game_guess_start"), ("g:rps", "game_rps_start"),
+    ("g:dice", "game_dice"), ("g:coin", "game_coin"), ("g:math", "game_math_start"),
+    ("rps:", "game_rps_play"), ("coin:", "game_coin_play"),
+    ("admin_stats", "admin_stats"), ("admin_add_balance", "admin_add_balance_start"),
+    ("admin_broadcast", "admin_broadcast_start"), ("admin_promo_add", "admin_promo_add_start"),
+    ("numl:", "num_list_cb"), ("numc:", "num_country_chosen"), ("numbuy", "num_buy"), ("numcancel", "num_cancel"),
+    ("numsms:", "num_sms_cb"), ("numhist", "num_history"), ("mynum:", "num_my_item"), ("numnoop", "num_noop"),
+    ("topup_hamyon", "hamyon_start"), ("hmamt:", "hamyon_amount_chosen"),
+    ("admin_subs", "admin_subs_menu"), ("sub_add", "sub_add_start"),
+    ("stars_custom", "stars_custom_start"), ("stars:", "stars_chosen"),
+    ("confirm_stars", "confirm_stars"), ("cancel_stars", "cancel_stars"),
+    ("admin_promo_list", "admin_promo_list"), ("cat_add:", "cat_add_start"), ("cat_manage", "cat_manage"),
+]
+
+
+def _resolve_cb(data: str):
+    for key, fname in _CB_TABLE:
+        if data == key or (key.endswith(":") and data.startswith(key)):
+            return globals().get(fname)
+    return None
+
+
+async def dispatch_menu_tap(message: types.Message, state: FSMContext, cb_data: str):
+    uid = message.from_user.id
+    fn = _resolve_cb(cb_data)
+    if fn is None:
+        await message.answer("⚠️ Tugma eskirgan. Bosh menyudan qaytadan tanlang.", reply_markup=main_menu(uid))
+        return
+    before = await state.get_state()
+    fake = _FakeCb(message, cb_data)
+    if "state" in inspect.signature(fn).parameters:
+        await fn(fake, state)
+    else:
+        await fn(fake)
+    after = await state.get_state()
+    if before is not None and after is None and uid not in NAV_PENDING:
+        await message.answer("🏠 <b>Bosh menyu</b>", reply_markup=main_menu(uid))
+
+
+def _is_menu_tap(m: types.Message) -> bool:
+    return bool(m.text) and m.from_user is not None and m.text in NAV_MENU.get(m.from_user.id, {})
+
+
+@dp.message(_is_menu_tap)
+async def nav_menu_tap(message: types.Message, state: FSMContext):
+    await dispatch_menu_tap(message, state, NAV_MENU[message.from_user.id][message.text])
+
+
+async def _do_nav_back(msg, uid: int, state: FSMContext):
+    hist = NAV_HIST.get(uid, [])
+    if len(hist) <= 1:
+        NAV_HIST[uid] = []
+        NAV_MENU[uid] = {}
+        await state.clear()
+        await msg.answer("🏠 <b>Bosh menyu</b>\nBo‘limni tanlang 👇", reply_markup=main_menu(uid))
+        return
+    hist.pop()
+    entry = hist[-1]
+    NAV_SUPPRESS.add(uid)
+    try:
+        await state.set_state(entry["state"])
+        await state.set_data(copy.deepcopy(entry["data"]))
+        NAV_MENU[uid] = dict(entry["map"])
+        await msg.answer(entry["text"] or "👇", reply_markup=entry["kb"] or nav_kb())
+    finally:
+        NAV_SUPPRESS.discard(uid)
+
+
+@dp.message(F.text == BTN_BACK)
+async def nav_back(message: types.Message, state: FSMContext):
+    await _do_nav_back(message, message.from_user.id, state)
+
+
+@dp.callback_query(F.data == "nav_back_cb")
+async def nav_back_cb(callback: types.CallbackQuery, state: FSMContext):
+    await _do_nav_back(callback.message, callback.from_user.id, state)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "nav_home_cb")
+async def nav_home_cb(callback: types.CallbackQuery, state: FSMContext):
+    uid = callback.from_user.id
+    NAV_HIST[uid] = []
+    NAV_MENU[uid] = {}
+    await state.clear()
+    await callback.message.answer("🏠 <b>Bosh menyu</b>\nBo‘limni tanlang 👇", reply_markup=main_menu(uid))
+    await callback.answer()
+
+
+@dp.message(F.text == BTN_NEWCHAT)
+async def ai_new_chat(message: types.Message, state: FSMContext):
+    await state.set_state(BotStates.ai_chat)
+    await state.update_data(history=[])
+    await message.answer("🧹 Suhbat tozalandi. Yangi savolingizni yozing ✍️")
+
+
+bot.session.middleware(NavKeyboardMiddleware())
+# ===================== MAJBURIY OBUNA =====================
+conn.execute('''CREATE TABLE IF NOT EXISTS subs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    chat_id TEXT,
+    verify INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+)''')
+conn.execute('''CREATE TABLE IF NOT EXISTS sub_ok (
+    user_id INTEGER NOT NULL,
+    sub_id INTEGER NOT NULL,
+    PRIMARY KEY (user_id, sub_id)
+)''')
+conn.commit()
+_MEMBER_CACHE: dict = {}
+
+
+def subs_all():
+    return conn.execute("SELECT * FROM subs ORDER BY id").fetchall()
+
+
+async def _is_member(chat, user_id: int):
+    """True/False; tekshirib bo'lmasa None (masalan, bot kanalda admin emas)."""
+    ts = _MEMBER_CACHE.get((chat, user_id))
+    if ts and _tm.time() - ts < 600:
+        return True
+    try:
+        m = await bot.get_chat_member(chat, user_id)
+    except Exception:
+        return None
+    ok = m.status in ("member", "administrator", "creator") or (m.status == "restricted" and getattr(m, "is_member", False))
+    if ok:
+        _MEMBER_CACHE[(chat, user_id)] = _tm.time()
+    return ok
+
+
+async def subs_missing(user_id: int) -> list:
+    missing = []
+    for sub in subs_all():
+        if sub["verify"]:
+            if await _is_member(sub["chat_id"], user_id) is False:
+                missing.append(sub)
+        elif not conn.execute("SELECT 1 FROM sub_ok WHERE user_id=? AND sub_id=?", (user_id, sub["id"])).fetchone():
+            missing.append(sub)
+    return missing
+
+
+async def send_sub_gate(target, missing: list):
+    rows = [[IB(text=f"{'📢' if s['kind'] == 'tg' else '🔗'} {s['title']}", url=s["url"], style=STYLE_BLUE)] for s in missing]
+    rows.append([IB(text="✅ Obuna bo‘ldim — tekshirish", callback_data="sub_check", style=STYLE_GREEN)])
+    await target.answer(
+        "🔒 <b>Botdan foydalanish uchun obuna bo‘ling</b>\n━━━━━━━━━━━━━━━\n"
+        "Quyidagi sahifalarga obuna bo‘ling, keyin «✅ Obuna bo‘ldim» tugmasini bosing 👇",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+class SubGateMiddleware(BaseMiddleware):
+    """Majburiy obuna: obuna bo'lmaganlar botdan foydalana olmaydi (admin, /start va to'lovlardan tashqari)."""
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user and not user.is_bot and user.id != ADMIN_ID:
+            try:
+                msg = event if isinstance(event, types.Message) else getattr(event, "message", None)
+                private = msg is not None and msg.chat.type == "private"
+                exempt = False
+                if isinstance(event, types.Message):
+                    exempt = bool(event.successful_payment) or (event.text or "").startswith("/start")
+                elif isinstance(event, types.CallbackQuery):
+                    exempt = event.data == "sub_check"
+                if private and not exempt and conn.execute("SELECT 1 FROM subs LIMIT 1").fetchone():
+                    missing = await subs_missing(user.id)
+                    if missing:
+                        await send_sub_gate(msg, missing)
+                        if isinstance(event, types.CallbackQuery):
+                            await event.answer()
+                        return None
+            except Exception:
+                logging.exception("Obuna tekshiruvi xatosi")
+        return await handler(event, data)
+
+
+def parse_sub_link(text: str):
+    t = (text or "").strip()
+    low = t.lower()
+    if "instagram.com" in low:
+        url = t if low.startswith("http") else "https://" + t
+        parts = [x for x in urlparse(url).path.split("/") if x]
+        name = parts[0] if parts else ""
+        return {"kind": "link", "title": f"Instagram: @{name}" if name else "Instagram", "url": url, "chat": None}
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(\+[\w-]+|joinchat/[\w-]+|[A-Za-z]\w{3,31})/?(?:\?.*)?$", t)
+    if m:
+        part = m.group(1)
+        if part.startswith("+") or part.startswith("joinchat"):
+            return {"kind": "link", "title": "Telegram kanal", "url": f"https://t.me/{part}", "chat": None}
+        return {"kind": "tg", "title": part, "url": f"https://t.me/{part}", "chat": f"@{part}"}
+    m = re.match(r"^@([A-Za-z]\w{3,31})$", t)
+    if m:
+        return {"kind": "tg", "title": m.group(1), "url": f"https://t.me/{m.group(1)}", "chat": f"@{m.group(1)}"}
+    if low.startswith(("http://", "https://")):
+        host = urlparse(t).netloc.replace("www.", "")
+        return {"kind": "link", "title": host or "Havola", "url": t, "chat": None}
+    return None
+
+
+dp.message.outer_middleware(SubGateMiddleware())
+dp.callback_query.outer_middleware(SubGateMiddleware())
+dp.message.outer_middleware(NavTrackMiddleware())
+dp.callback_query.outer_middleware(NavTrackMiddleware())
+
+
+# ===================== CLICK TO'LOVI (Telegram Payments) =====================
+conn.execute('''CREATE TABLE IF NOT EXISTS payments (
+    charge_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    provider_charge_id TEXT,
+    payload TEXT,
+    created_at TEXT NOT NULL
+)''')
+conn.commit()
+
+CLICK_QUICK = (5000, 10000, 25000, 50000, 100000)
+
+
+def click_amount_keyboard():
+    btns = [IB(text=f"{fmt(a)} so‘m", callback_data=f"clickamt:{a}") for a in CLICK_QUICK if CLICK_MIN <= a <= CLICK_MAX]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
+
+
+async def send_click_invoice(chat_id: int, user_id: int, amount: int):
+    await bot.send_invoice(
+        chat_id=chat_id,
+        title="Balansni to‘ldirish",
+        description=f"VerixUz balansiga +{fmt(amount)} so‘m",
+        payload=f"topup:{user_id}:{amount}",
+        provider_token=CLICK_PROVIDER_TOKEN,
+        currency="UZS",
+        prices=[types.LabeledPrice(label="Balans", amount=amount * 100)],  # Telegram summani tiyinlarda kutadi
+    )
+
+
+@dp.callback_query(F.data == "topup_click")
+async def topup_click_start(callback: types.CallbackQuery, state: FSMContext):
+    if not CLICK_PROVIDER_TOKEN:
+        await callback.message.answer("🚧 <b>Tez orada!</b>\n\n💳 Click orqali avto-to‘ldirish yaqinda qo‘shiladi 🔜")
+        await callback.answer()
+        return
+    await state.clear()
+    await state.set_state(BotStates.click_amount)
+    await callback.message.answer(
+        "💳 <b>Click orqali to‘ldirish</b>\n━━━━━━━━━━━━━━━\n"
+        f"Summani tanlang yoki o‘zingiz yozing ({fmt(CLICK_MIN)} – {fmt(CLICK_MAX)} so‘m) 👇",
+        reply_markup=click_amount_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("clickamt:"))
+async def click_amount_chosen(callback: types.CallbackQuery, state: FSMContext):
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    if not CLICK_PROVIDER_TOKEN or not CLICK_MIN <= amount <= CLICK_MAX:
+        await callback.answer("Summa noto‘g‘ri", show_alert=True)
+        return
+    await state.clear()
+    await send_click_invoice(callback.message.chat.id, callback.from_user.id, amount)
+    await callback.answer()
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(q: types.PreCheckoutQuery):
+    ok = (q.invoice_payload.startswith("topup:") and q.currency == "UZS"
+          and CLICK_MIN * 100 <= q.total_amount <= CLICK_MAX * 100)
+    await q.answer(ok=ok, error_message=None if ok else "To‘lov ma’lumotlari noto‘g‘ri. Qaytadan urinib ko‘ring.")
+
+
+# Muhim: bu handler holat (state) ishlovchilaridan OLDIN turishi kerak — pul albatta hisobga tushsin
+@dp.message(F.successful_payment)
+async def successful_payment(message: types.Message, state: FSMContext):
+    sp = message.successful_payment
+    user = message.from_user
+    uid = user.id
+    ensure_user(uid, user.username or "", user.full_name or "")
+    amount = sp.total_amount // 100
+    with conn:
+        ins = conn.execute(
+            "INSERT OR IGNORE INTO payments(charge_id,user_id,amount,provider_charge_id,payload,created_at) VALUES(?,?,?,?,?,?)",
+            (sp.telegram_payment_charge_id, uid, amount, sp.provider_payment_charge_id, sp.invoice_payload,
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        if ins.rowcount == 1:
+            conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount, uid))
+    if ins.rowcount != 1:
+        return  # bu to'lov allaqachon hisobga olingan
+    await state.clear()
+    await message.answer("🎉")
+    await message.answer(
+        f"✅ <b>To‘lov qabul qilindi!</b>\n💰 +{fmt(amount)} so‘m\n💳 Balansingiz: <b>{fmt(get_balance(uid))} so‘m</b>",
+        reply_markup=main_menu(uid),
+    )
+    uname = f"@{html.escape(user.username)}" if user.username else "ko‘rsatilmagan"
+    await notify_channel(
+        ORDER_CHANNEL,
+        "💳 <b>CLICK TO‘LOVI</b>\n━━━━━━━━━━━━━━━\n"
+        f"👤 {html.escape(user.full_name or '—')} ({uname})\n🆔 <code>{uid}</code>\n"
+        f"💰 Summa: <b>{fmt(amount)} so‘m</b>\n📅 {now_uz()}\n"
+        f"🧾 <code>{html.escape(sp.telegram_payment_charge_id)}</code>",
+    )
+
+
+def _has_custom_emoji(m: types.Message) -> bool:
+    return bool(m.entities) and any(e.type == "custom_emoji" for e in m.entities)
+
+
+def _slice16(b: bytes, start: int, end: int) -> str:
+    """Telegram offsetlari UTF-16 birlikda: shunga mos kesish."""
+    return b[start * 2:end * 2].decode("utf-16-le", errors="ignore")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, _has_custom_emoji)
+async def admin_collect_emoji(message: types.Message):
+    """
+    Admin animatsiyali emoji yuboradi. Ikki usul:
+      1) Juftlik:  ✨ [ikonka]  🌐 [ikonka]  📱 [ikonka]  — har bir oddiy emoji o'zidan keyingi ikonkaga almashadi
+      2) Faqat ikonka — u o'zining asl emojisiga almashadi
+    """
+    text = message.text or ""
+    b = text.encode("utf-16-le")
+    ents = [e for e in message.entities if e.type == "custom_emoji"]
+    ranges = [(e.offset, e.offset + e.length) for e in ents]
+
+    def in_custom(pos: int) -> bool:
+        return any(r0 <= pos < r1 for r0, r1 in ranges)
+
+    found = {}
+    for e in ents:
+        k = e.offset
+        while k > 0 and _slice16(b, k - 1, k).isspace():
+            k -= 1
+        target = None
+        if k > 0 and not in_custom(k - 1):
+            t = k
+            while t > 0 and not _slice16(b, t - 1, t).isspace() and not in_custom(t - 1):
+                t -= 1
+            target = _slice16(b, t, k)
+        if not target or any(c.isalnum() for c in target):
+            target = _slice16(b, e.offset, e.offset + e.length)  # ikonkaning o'z emojisi
+        found[_base(target)] = e.custom_emoji_id
+
+    global EMOJI_OK
+    EMOJI_OK = True
+    EMOJI_IDS.update(found)
+    save_emoji_ids()
+    lines = "\n".join(f"{ch} → <code>{cid}</code>" for ch, cid in found.items())
+    await message.answer(
+        f"✅ {len(found)} ta animatsiyali emoji saqlandi (jami: {len(EMOJI_IDS)}):\n{lines}\n\n"
+        "Yana yuborishingiz mumkin. Tayyor bo‘lgach /start bosib ko‘ring."
+    )
+
+
+EMOJI_SLOTS = ["✨", "🌐", "⚡", "📱", "🎮", "💳", "👥", "💰", "👇", "🤖", "👋", "🎉", "🏆", "📩", "✅", "❌", "⚠", "🔢", "🎲", "🪙", "🧠", "✊", "🎁", "📝", "📸", "✈", "🔴", "📊", "📌", "🔗", "🆔", "👤", "📅", "📨", "🧾", "⏳", "🎯", "🏠", "📋", "🗑", "➕", "📢", "⚙", "🔥", "❤", "👍", "👁", "🔄", "🔁", "🧹", "💻", "🗓", "📚", "✍", "💼", "🧩", "😎", "😔", "🤝", "🦅", "🪨", "📄", "✂"]
+
+
+@dp.message(Command("emoji"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_info(message: types.Message):
+    have = [e for e in EMOJI_SLOTS if _base(e) in EMOJI_IDS]
+    missing = [e for e in EMOJI_SLOTS if _base(e) not in EMOJI_IDS]
+    await message.answer(
+        "🎞 <b>Animatsiyali emoji sozlash</b>\n\n"
+        f"Saqlangan: {' '.join(have) if have else '—'}\n"
+        f"Hali yo‘q: {' '.join(missing) if missing else '—'}\n\n"
+        "<b>Qanday qo‘shiladi:</b>\n"
+        "1) Premium akkauntingizdan shu botga xabar yozing.\n"
+        "2) Avval oddiy emoji, keyin bo‘sh joy, keyin emoji panelidan tanlangan animatsiyali ikonka. "
+        "Masalan: «✨ [ikonka] 🌐 [ikonka] 📱 [ikonka]».\n"
+        "3) Bot hammasini saqlaydi. /start bosib tekshiring.\n\n"
+        "/emojiclear — hammasini o‘chirish."
+    )
+
+
+EMOJI_PACK_RE = re.compile(r"t\.me/addemoji/([A-Za-z0-9_]+)")
+
+
+def _has_pack_link(m: types.Message) -> bool:
+    return bool(m.text) and bool(EMOJI_PACK_RE.search(m.text))
+
+
+@dp.message(F.from_user.id == ADMIN_ID, _has_pack_link)
+async def admin_emoji_pack(message: types.Message):
+    """Admin emoji paketi havolasini (t.me/addemoji/NOM) yuborsa, bot paketdagi mos emojilarni avtomatik saqlaydi."""
+    name = EMOJI_PACK_RE.search(message.text).group(1)
+    try:
+        pack_set = await bot.get_sticker_set(name)
+    except Exception:
+        logging.warning("Emoji paketi olinmadi: %s", name, exc_info=True)
+        await message.answer("⚠️ Paket topilmadi. Havolani tekshiring (t.me/addemoji/...).")
+        return
+    slot_keys = {_base(e) for e in EMOJI_SLOTS}
+    found = {}
+    for st in pack_set.stickers:
+        if st.custom_emoji_id and st.emoji:
+            key = _base(st.emoji)
+            if key in slot_keys and key not in found:  # har bir emojidan birinchisi
+                found[key] = st.custom_emoji_id
+    total = len(pack_set.stickers)
+    if not found:
+        await message.answer(
+            f"ℹ️ «{html.escape(pack_set.title)}» paketida {total} ta emoji bor, lekin botda ishlatiladigan "
+            "emojilarga (✨ 🌐 📱 🎮 💳 ...) mos keladigani topilmadi.\n\n"
+            "Bu paket logotip/belgilar to‘plami bo‘lishi mumkin. Oddiy emoji to‘plami (Apple uslubidagi, "
+            "animatsiyali) paketini yuboring, yoki ikonkalarni «✨ [ikonka]» juftligi ko‘rinishida yuboring."
+        )
+        return
+    global EMOJI_OK
+    EMOJI_OK = True
+    EMOJI_IDS.update(found)
+    save_emoji_ids()
+    await message.answer(
+        f"✅ «{html.escape(pack_set.title)}» paketidan {len(found)} ta emoji saqlandi "
+        f"(paketda jami {total} ta):\n{' '.join(found)}\n\n"
+        "/start bosib tekshiring. Yoqmasa: /emojiclear."
+    )
+
+
+@dp.message(Command("emojitest"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_test(message: types.Message):
+    """Diagnostika: animatsiyali emoji nega ko'rinmayotganini aniqlash uchun."""
+    if not EMOJI_IDS:
+        await message.answer("ℹ️ Avval emoji saqlang (paket havolasi yoki «✨ [ikonka]» yuboring).")
+        return
+    ch, cid = next(iter(EMOJI_IDS.items()))
+    # 1) Bot almashtirishni to'g'ri qilyaptimi? (kodni oddiy matn qilib ko'rsatamiz)
+    await message.answer(f"1) Almashtirish natijasi (kod):\n{apply_custom_emoji(ch + ' Sinov')}", parse_mode=None)
+    # 2) HTML usuli
+    try:
+        await bot.send_message(message.chat.id, f'2) <tg-emoji emoji-id="{cid}">{ch}</tg-emoji> HTML usuli')
+    except Exception as e:
+        await message.answer(f"2) HTML usuli xato berdi: {e}", parse_mode=None)
+    # 3) Entity usuli
+    try:
+        length = len(ch.encode("utf-16-le")) // 2
+        await bot.send_message(
+            message.chat.id, f"{ch} 3) entity usuli", parse_mode=None,
+            entities=[types.MessageEntity(type="custom_emoji", offset=0, length=length, custom_emoji_id=cid)],
+        )
+    except Exception as e:
+        await message.answer(f"3) Entity usuli xato berdi: {e}", parse_mode=None)
+    await message.answer(
+        "ℹ️ 2- va 3-xabarda emoji <b>oddiy</b> ko‘rinsa, Telegram botingizga animatsiyali emoji "
+        "yuborishga ruxsat bermayapti (kod to‘g‘ri ishlayapti). Animatsiyali bo‘lsa, ruxsat bor."
+    )
+
+
+@dp.message(Command("resetgames"), F.from_user.id == ADMIN_ID)
+async def admin_reset_games(message: types.Message, command: CommandObject):
+    """Admin: o'yin limitlarini tiklash (sinash uchun). /resetgames — o'zingiz, /resetgames 123456 — boshqa foydalanuvchi."""
+    arg = (command.args or "").strip()
+    uid = int(arg) if arg.isdigit() else message.from_user.id
+    with conn:
+        conn.execute("DELETE FROM game_plays WHERE user_id=?", (uid,))
+    await message.answer(f"🔄 {uid} uchun o‘yin imkoniyatlari tiklandi.")
+
+
+@dp.message(Command("resetlimit"), F.from_user.id == ADMIN_ID)
+async def admin_reset_limit(message: types.Message, command: CommandObject):
+    """Admin: o'yin limitini tiklash. /resetlimit (o'zingiz uchun) yoki /resetlimit 123456789"""
+    arg = (command.args or "").strip()
+    uid = int(arg) if arg.isdigit() else message.from_user.id
+    with conn:
+        conn.execute("DELETE FROM game_plays WHERE user_id=?", (uid,))
+    await message.answer(f"✅ {uid} uchun o‘yin limiti tiklandi.")
+
+
+@dp.message(Command("emojilist"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_list(message: types.Message):
+    """Saqlangan animatsiyali emojilarni ko'rsatadi: chapda oddiy, o'ngda animatsiyali."""
+    if not EMOJI_IDS:
+        await message.answer("Saqlangan animatsiyali emoji yo‘q.")
+        return
+    items = list(EMOJI_IDS.items())
+    for i in range(0, len(items), 40):
+        text, ents = "", []
+        for ch, cid in items[i:i + 40]:
+            text += f"{ch}  →  "
+            ents.append(types.MessageEntity(type="custom_emoji", offset=len(text.encode("utf-16-le")) // 2,
+                                            length=len(ch.encode("utf-16-le")) // 2, custom_emoji_id=cid))
+            text += ch + "\n"
+        await bot.send_message(message.chat.id, text, entities=ents, parse_mode=None)
+    await message.answer("Noto‘g‘ri ko‘ringanini o‘chirish: <code>/emojidel 📸 📞</code>\nHammasini: /emojiclear")
+
+
+@dp.message(Command("emojidel"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_del(message: types.Message, command: CommandObject):
+    arg = (command.args or "").replace("\ufe0f", "")
+    removed = [k for k in list(EMOJI_IDS) if k in arg]
+    for k in removed:
+        EMOJI_IDS.pop(k, None)
+    save_emoji_ids()
+    await message.answer(f"🗑 O‘chirildi: {' '.join(removed) or '—'}\nQolgan: {len(EMOJI_IDS)} ta")
+
+
+@dp.message(Command("emojiclear"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_clear(message: types.Message):
+    EMOJI_IDS.clear()
+    save_emoji_ids()
+    await message.answer("🧹 Animatsiyali emojilar tozalandi (oddiy emoji ishlaydi).")
+
+
+@dp.message(F.sticker, F.from_user.id == ADMIN_ID)
+async def admin_sticker_id(message: types.Message):
+    """Admin botga stiker yuborsa, uning file_id sini qaytaradi (WELCOME_STICKER uchun)."""
+    await message.answer(
+        "🎞 Stiker file_id:\n"
+        f"<code>{message.sticker.file_id}</code>\n\n"
+        "Buni .env ga qo‘ying:\n"
+        f"<code>WELCOME_STICKER={message.sticker.file_id}</code>"
+    )
+
+
+# ----- menyu tugmalari: ular har doim holatdan (state) ustun turadi -----
+# ===================== BO'LIMLAR: Sun'iy intellekt, 2-bo'lim, Prank =====================
+PRANK_URL = "https://t.me/tuzoqchibot"
+# Quyidagi izohni @tuzoqchibot vazifasiga qarab o'zingiz tahrirlang:
+PRANK_DESC = (
+    "Bu bot do‘stlaringiz bilan quvnoq hazil (prank) qilish uchun mo‘ljallangan. "
+    "Havolani bosib botga kiring va ko‘rsatmalarga amal qiling. "
+    "Hazil faqat yoqimli va zarar yetkazmaydigan bo‘lsin 😉"
+)
+
+
+def ai_section_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KB(text=BTN_AI), KB(text=BTN_TEXT)],
+            [KB(text=BTN_IMG), KB(text=BTN_ASSIST)],
+            [KB(text=BTN_HOME)],
+        ],
+        resize_keyboard=True, input_field_placeholder="👇 Xizmatni tanlang",
+    )
+
+
+def page2_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KB(text=BTN_STARS), KB(text=BTN_NUMBERS)],
+            [KB(text=BTN_DONAT)],
+            [KB(text=BTN_APPS), KB(text=BTN_DLGAMES)],
+            [KB(text=BTN_PRANK)],
+            [KB(text=BTN_PAGE1)],
+        ],
+        resize_keyboard=True, input_field_placeholder="👇 Tanlang",
+    )
+
+
+@dp.message(F.text == BTN_AISEC)
+async def ai_section(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "🤖 <b>Sun‘iy intellekt</b>\n━━━━━━━━━━━━━━━\nKerakli xizmatni tanlang 👇",
+        reply_markup=ai_section_kb(),
+    )
+
+
+@dp.message(F.text == BTN_PAGE2)
+async def page2_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("📂 <b>2-bo‘lim</b>\n━━━━━━━━━━━━━━━\nKerakli bo‘limni tanlang 👇", reply_markup=page2_kb())
+
+
+@dp.message(F.text == BTN_PAGE1)
+async def page1_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🏠 <b>1-bo‘lim</b>\nBo‘limni tanlang 👇", reply_markup=main_menu(message.from_user.id))
+
+
+@dp.message(F.text == BTN_PRANK)
+async def prank_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔗 @tuzoqchibot ni ochish", url=PRANK_URL, style=STYLE_GREEN)]])
+    await message.answer(
+        "😈 <b>Prank</b>\n\n"
+        f"🔗 {PRANK_URL}\n\n"
+        f"ℹ️ {html.escape(PRANK_DESC)}",
+        reply_markup=kb, disable_web_page_preview=True,
+    )
+
+
+@dp.message(F.text == BTN_AI)
+async def ai_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.ai_chat)
+    await state.update_data(history=[])
+    await message.answer(
+        "🤖 <b>AI Suhbatdosh</b>\n"
+        "Bu yerda menga <b>erkin yozishingiz</b> mumkin — istalgan savol bering.\n\n"
+        "Yangi mavzu uchun «🧹 Yangi suhbat», chiqish uchun «🔙 Bosh Menyu» ni bosing.",
+        reply_markup=ai_nav_kb(),
+    )
+
+
+@dp.message(F.text == BTN_TEXT)
+async def translate_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "🌐 <b>Tarjimon</b>\nQaysi tilga tarjima qilamiz? 👇",
+        reply_markup=lang_keyboard(),
+    )
+
+
+@dp.message(F.text == BTN_ASSIST)
+async def assistant_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "⚡️ <b>Smart Asistent</b>\nQanday yordam kerak? Rejimni tanlang 👇",
+        reply_markup=assist_keyboard(),
+    )
+
+
+@dp.message(F.text == BTN_IMG)
+async def image_gen(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🎨 <b>Rasm generatori</b>\nBu bo‘lim hozircha ishlamayapti. Tez orada ishga tushadi! ⏳")
+
+
+@dp.message(F.text == BTN_GAMES)
+async def games_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(f"🎮 <b>Mini o‘yinlar</b>\nO‘ynash uchun o‘yinni tanlang 👇\n\n🎁 Har bir g‘alaba uchun +{fmt(GAME_WIN_REWARD_TIYIN // 100)} so‘m bonus!\n🎯 Har bir o‘yinga {GAME_PLAY_LIMIT} ta imkoniyat ({GAME_PLAY_WINDOW_H} soatda yangilanadi)", reply_markup=games_keyboard())
+
+
+@dp.message(F.text == BTN_CONTACT)
+async def contact_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.contact)
+    await message.answer(
+        "📩 <b>Admin bilan bog‘lanish</b>\nXabaringizni yozing (matn, rasm yoki fayl) — adminga yetkazaman.\n"
+        "Bekor qilish uchun «⬅️ Ortga» yoki «🔙 Bosh Menyu» ni bosing.",
+        reply_markup=nav_kb(),
+    )
+
+
+@dp.message(F.text == BTN_PROMO)
+async def promo_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.promo)
+    await message.answer("🎁 Promokodni yuboring:", reply_markup=nav_kb())
+
+
+@dp.message(F.text == BTN_BAL)
+async def balance_section(message: types.Message, state: FSMContext):
+    await state.clear()
+    balance = ensure_user(message.from_user.id, message.from_user.username or "", message.from_user.full_name or "")
+    grow = conn.execute("SELECT game_tiyin FROM users WHERE user_id=?", (message.from_user.id,)).fetchone()
+    extra = f"\n🎮 O‘yin bonusi: {grow['game_tiyin'] / 100:.2f} so‘m (1 so‘mga yetganda balansga qo‘shiladi)" if grow and grow["game_tiyin"] else ""
+    await message.answer(
+        f"💳 <b>Balansingiz:</b> {fmt(balance)} so‘m{extra}\n\nTo‘ldirish yoki do‘st taklif qilish uchun tugmani bosing 👇",
+        reply_markup=balance_keyboard(),
+    )
+
+
+@dp.message(F.text == BTN_SMM)
+async def smm_section(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("📱 <b>SMM xizmatlari</b>\nQaysi platformani tanlaysiz?", reply_markup=smm_menu())
+
+
+# ===================== TELEGRAM PREMIUM =====================
+PREMIUM_MONTHS = (3, 6, 12)
+# TAXMINIY narxlar (tekshirilmagan): 3 oy = sizning misolingiz (155 000); 6 va 12 oy Telegramning Stars nisbati
+# (1000 : 1500 : 2500) bo'yicha hisoblangan. Haqiqiy so'm narxini Telegram ilovasida ko'rib, /setpremium bilan kiriting.
+PREMIUM_DEFAULT_TG_PRICE = {3: 155000, 6: 232500, 12: 387500}
+USERNAME_RE = re.compile(r"^@?([A-Za-z][A-Za-z0-9_]{4,31})$")
+
+
+def premium_tg_price(months: int) -> int:
+    v = get_setting(f"premium_tg_{months}")
+    return int(v) if v and v.isdigit() else PREMIUM_DEFAULT_TG_PRICE[months]
+
+
+def premium_price(months: int) -> int:
+    """Bizning narx = Telegram narxi - PREMIUM_DISCOUNT + PREMIUM_MARKUP."""
+    return max(1000, premium_tg_price(months) - PREMIUM_DISCOUNT + PREMIUM_MARKUP)
+
+
+def premium_keyboard():
+    rows = [[IB(text=f"⭐ {m} oylik — {fmt(premium_price(m))} so‘m" + (" 🔜" if m in PREMIUM_DISABLED_MONTHS else ""), callback_data=f"prem:{m}")] for m in PREMIUM_MONTHS]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(F.text == BTN_PREMIUM)
+async def premium_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "⭐ <b>Telegram Premium</b>\n\n"
+        "Premium sovg‘a sifatida akkauntingizga ulanadi — parol kerak emas, faqat <b>@username</b> yetarli.\n"
+        "Muddatni tanlang 👇",
+        reply_markup=premium_keyboard(),
+    )
+
+
+@dp.callback_query(F.data.startswith("prem:"))
+async def premium_chosen(callback: types.CallbackQuery, state: FSMContext):
+    try:
+        months = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        months = 0
+    if months not in PREMIUM_MONTHS:
+        await callback.answer("Tarif topilmadi", show_alert=True)
+        return
+    if months in PREMIUM_DISABLED_MONTHS:
+        await state.clear()
+        await callback.message.answer(
+            "🚧 <b>Tez orada!</b>\n\n"
+            f"⭐ {months} oylik Telegram Premium hozircha ishlamayapti.\n"
+            "🔜 Yaqinda qo‘shiladi — kuzatib boring!\n\n"
+            "💡 Boshqa muddatlarni tanlashingiz mumkin 👇",
+            reply_markup=premium_keyboard(),
+        )
+        await callback.answer()
+        return
+    price = premium_price(months)
+    await state.clear()
+    await state.update_data(prem_months=months, prem_price=price)
+    await state.set_state(BotStates.premium_user)
+    await callback.message.answer(
+        f"⭐ <b>Telegram Premium — {months} oy</b>\nNarx: <b>{fmt(price)} so‘m</b>\n\n"
+        "Premium ulanadigan akkauntning <b>@username</b> ini yuboring (masalan: @username):"
+    )
+    await callback.answer()
+
+
+@dp.message(BotStates.premium_user)
+async def premium_username(message: types.Message, state: FSMContext):
+    m = USERNAME_RE.match((message.text or "").strip())
+    if not m:
+        await message.answer("⚠️ Username noto‘g‘ri. Masalan: @username (5–32 belgi: lotin harf, raqam, _).")
+        return
+    target = "@" + m.group(1)
+    valid, _nm = await check_username_api(target)
+    if valid is False:
+        await message.answer("⚠️ Bu @username topilmadi yoki shaxsiy akkaunt emas (kanal/guruh bo‘lmasin). Qaytadan yozing.")
+        return
+    data = await state.get_data()
+    months, price = data.get("prem_months"), data.get("prem_price")
+    if months not in PREMIUM_MONTHS or not isinstance(price, int):
+        await state.clear()
+        await message.answer("Ma’lumot eskirgan. Qaytadan boshlang.", reply_markup=main_menu(message.from_user.id))
+        return
+    await state.update_data(prem_user=target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_prem")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_prem")],
+    ])
+    await message.answer(
+        "📋 <b>BUYURTMA TAFSILOTLARI</b>\n\n"
+        f"⭐ Xizmat: Telegram Premium — {months} oy\n"
+        f"👤 Akkaunt: {html.escape(target)}\n"
+        f"💰 Narx: {fmt(price)} so‘m\n"
+        f"💳 Balansingiz: {fmt(get_balance(message.from_user.id))} so‘m",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "cancel_prem")
+async def cancel_prem(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Buyurtma bekor qilindi.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_prem")
+async def confirm_prem(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    data = await state.get_data()
+    months, target, price = data.get("prem_months"), data.get("prem_user"), data.get("prem_price")
+    if months not in PREMIUM_MONTHS or not target or not isinstance(price, int):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()  # ikki marta bosishdan himoya
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, f"premium_{months}", f"⭐ Telegram Premium — {months} oy", months, target, price, "processing",
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    kind, info = await api_purchase("premium", f"vx-prem-{order_id}", user.id, username=target.lstrip("@"), months=months)
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="⭐", title="Premium buyurtma",
+        detail=f"⭐ <b>Xizmat:</b> Telegram Premium — {months} oy\n🎯 <b>Akkaunt:</b> {html.escape(target)}\n", sync=True,
+        done_text=f"Telegram Premium ({months} oy) {target} akkauntiga ulandi!",
+    )
+
+
+@dp.message(Command("setpremium"), F.from_user.id == ADMIN_ID)
+async def admin_set_premium(message: types.Message, command: CommandObject):
+    """/setpremium 3 155000  -> 3 oylik Telegram narxi 155 000; bizda 154 900 bo'ladi."""
+    args = (command.args or "").split()
+    if len(args) == 2 and args[0] in ("3", "6", "12") and args[1].isdigit() and int(args[1]) >= 1000:
+        set_setting(f"premium_tg_{args[0]}", int(args[1]))
+        await message.answer(
+            f"✅ {args[0]} oylik: Telegram narxi {fmt(int(args[1]))} so‘m → bizda {fmt(premium_price(int(args[0])))} so‘m"
+        )
+        return
+    lines = "\n".join(
+        f"• {m} oy: Telegram {fmt(premium_tg_price(m))} → bizda {fmt(premium_price(m))} so‘m" for m in PREMIUM_MONTHS
+    )
+    await message.answer(
+        f"⭐ <b>Premium narxlari</b>\n{lines}\n\n"
+        "O‘zgartirish: <code>/setpremium 3 155000</code>\n"
+        "(Telegramdagi so‘m narxini yozing, bot unga " f"{fmt(PREMIUM_MARKUP - PREMIUM_DISCOUNT)} so‘m ustama qo‘shadi.)"
+    )
+
+
+# ===================== KO'RINMAS HIKOYA (bepul, faqat ochiq akkauntlar) =====================
+conn.execute('''CREATE TABLE IF NOT EXISTS story_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    ig_username TEXT NOT NULL,
+    day TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)''')
+conn.commit()
+
+_IG_RESERVED = {"stories", "p", "reel", "reels", "explore", "accounts", "tv", "direct", "about", "developer", "legal"}
+_MEDIA_HINT = (".mp4", ".jpg", ".jpeg", ".png", ".webp", "cdninstagram", "fbcdn", "scontent")
+_story_last_alert = 0.0
+
+
+def parse_ig_username(text: str):
+    """Instagram havolasi yoki @username dan akkaunt nomini ajratadi; noto'g'ri bo'lsa None."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    if "instagram.com" in t.lower():
+        if not t.lower().startswith("http"):
+            t = "https://" + t
+        parsed = urlparse(t)
+        if not parsed.netloc.lower().endswith("instagram.com"):
+            return None
+        parts = [x for x in parsed.path.split("/") if x]
+        if not parts:
+            return None
+        if parts[0].lower() == "stories" and len(parts) > 1:
+            cand = parts[1]
+        elif parts[0].lower() in _IG_RESERVED:
+            return None
+        else:
+            cand = parts[0]
+    else:
+        cand = t.lstrip("@")
+    return cand.lower() if re.fullmatch(r"[A-Za-z0-9._]{1,30}", cand) else None
+
+
+def _is_media_url(v) -> bool:
+    return isinstance(v, str) and v.startswith("http") and any(h in v.lower() for h in _MEDIA_HINT)
+
+
+def extract_story_media(data, out=None, seen=None):
+    """API javobidan (JSON) media havolalarini umumiy usulda yig'adi: [(tur, url), ...].
+    Aniq provayder tanlangach, javob namunasiga qarab moslashtiriladi."""
+    out = [] if out is None else out
+    seen = set() if seen is None else seen
+    if isinstance(data, dict):
+        vv = data.get("video_versions")
+        if isinstance(vv, list) and vv and isinstance(vv[0], dict) and _is_media_url(vv[0].get("url")):
+            u = vv[0]["url"]
+            if u not in seen:
+                seen.add(u)
+                out.append(("video", u))
+            return out
+        iv = data.get("image_versions2")
+        cands = iv.get("candidates") if isinstance(iv, dict) else None
+        if isinstance(cands, list) and cands and isinstance(cands[0], dict) and _is_media_url(cands[0].get("url")):
+            u = cands[0]["url"]
+            if u not in seen:
+                seen.add(u)
+                out.append(("photo", u))
+            return out
+        urls = [(k, v) for k, v in data.items() if _is_media_url(v)]
+        if urls:
+            vids = [v for k, v in urls if ".mp4" in v.lower() or "video" in k.lower()]
+            pick = vids[0] if vids else urls[0][1]
+            if pick not in seen:
+                seen.add(pick)
+                out.append(("video" if vids else "photo", pick))
+        for v in data.values():
+            if isinstance(v, (dict, list)):
+                extract_story_media(v, out, seen)
+    elif isinstance(data, list):
+        for v in data:
+            extract_story_media(v, out, seen)
+    return out
+
+
+async def _story_request(value: str):
+    """API'ga bitta so'rov yuboradi: (status, data)."""
+    headers = {STORY_API_KEY_HEADER: STORY_API_KEY}
+    if STORY_API_HOST:
+        headers["x-rapidapi-host"] = STORY_API_HOST
+    session = await get_session()
+    if STORY_API_METHOD == "POST":
+        try:
+            form = aiohttp.FormData(default_to_multipart=True)
+        except TypeError:  # eski aiohttp
+            form = aiohttp.FormData()
+        form.add_field(STORY_API_FIELD, value)
+        req = session.post(STORY_API_URL, data=form, headers=headers)
+    else:
+        req = session.get(STORY_API_URL.replace("{username}", quote(value)), headers=headers)
+    async with req as resp:
+        status = resp.status
+        data = await resp.json(content_type=None)
+    return status, data
+
+
+async def fetch_public_stories(username: str):
+    """(items, error) qaytaradi. error: None | 'not_configured' | 'service' | 'private'."""
+    if not STORY_API_URL or not STORY_API_KEY:
+        return None, "not_configured"
+    # Nuqtali nomlar (masalan school.11.b) ba'zan havola deb tushuniladi: avval to'liq havola bilan, keyin oddiy nom bilan sinaymiz
+    attempts = [f"https://www.instagram.com/{username}/", username] if "." in username else [username]
+    for value in attempts:
+        try:
+            status, data = await _story_request(value)
+        except Exception:
+            logging.exception("Hikoya API so'rovi bajarilmadi")
+            return None, "service"
+        if status in (401, 402, 403, 429) or status >= 500:
+            logging.error("Hikoya API xatosi: HTTP %s %s", status, str(data)[:300])
+            return None, "service"
+        if status == 404:
+            logging.info("Hikoya API 404 (%s): %s", value, str(data)[:300])
+            continue
+        if isinstance(data, dict):
+            msg = str(data.get("error") or data.get("message") or "").lower()
+            if "private" in msg or "not found" in msg or "does not exist" in msg:
+                logging.info("Hikoya API: akkaunt topilmadi/yopiq (%s): %s", value, str(data)[:300])
+                continue
+        items = extract_story_media(data)[:STORY_MAX_ITEMS]
+        if not items:
+            logging.info("Hikoya API javobida media topilmadi (%s): %s", value, str(data)[:600])
+        return items, None
+    return None, "private"
+
+
+async def _download(url: str, limit: int = 45 * 1024 * 1024) -> bytes:
+    session = await get_session()
+    async with session.get(url) as r:
+        if r.status != 200:
+            raise RuntimeError(f"HTTP {r.status}")
+        if r.content_length and r.content_length > limit:
+            raise RuntimeError("fayl juda katta")
+        data = await r.read()
+    if len(data) > limit:
+        raise RuntimeError("fayl juda katta")
+    return data
+
+
+async def send_story_item(message: types.Message, kind: str, url: str):
+    send = message.answer_video if kind == "video" else message.answer_photo
+    try:
+        await send(url)
+        return
+    except Exception:
+        logging.info("Havola orqali yuborilmadi, yuklab yuboriladi")
+    data = await _download(url)
+    await send(BufferedInputFile(data, filename="story.mp4" if kind == "video" else "story.jpg"))
+
+
+@dp.message(F.text == BTN_STORY)
+async def story_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    if not STORY_API_URL or not STORY_API_KEY:
+        hint = "\n\n🛠 <i>Admin uchun: .env ga STORY_API_KEY=... ni yozing.</i>" if message.from_user.id == ADMIN_ID else ""
+        await message.answer(
+            "🚧 <b>Tez orada!</b>\n\n"
+            "👻 «Ko‘rinmas hikoya» hozircha ishga tushirilmoqda.\n"
+            "🔜 Yaqinda qo‘shiladi — kuzatib boring!" + hint
+        )
+        return
+    await state.set_state(BotStates.story_user)
+    limit = f"Kuniga {STORY_DAILY_LIMIT} ta so‘rov." if STORY_DAILY_LIMIT else ""
+    await message.answer(
+        "👻 <b>Ko‘rinmas hikoya</b> — <b>bepul</b>\n\n"
+        "Instagram <b>ochiq</b> akkaunt havolasini yoki @username ni yuboring, faol hikoyalarini yuklab beraman.\n\n"
+        "⚠️ Yopiq akkauntlar ishlamaydi. Hikoyalarni egasining ruxsatisiz tarqatmang.\n"
+        f"📅 {limit}\n\n"
+        "Masalan: <code>@username</code> yoki <code>https://instagram.com/username</code>",
+        reply_markup=nav_kb(),
+    )
+
+
+@dp.message(BotStates.story_user)
+async def story_process(message: types.Message, state: FSMContext):
+    global _story_last_alert
+    username = parse_ig_username(message.text or "")
+    if not username:
+        await message.answer("⚠️ Akkaunt nomi yoki Instagram havolasini yuboring. Masalan: @username")
+        return
+    if not STORY_API_URL or not STORY_API_KEY:
+        await state.clear()
+        await message.answer("🚧 <b>Tez orada!</b>\n\n👻 Bu xizmat hozircha ishga tushirilmoqda. Yaqinda qo‘shiladi 🔜", reply_markup=main_menu(message.from_user.id))
+        return
+    uid = message.from_user.id
+    today = datetime.now(UZ_TZ).strftime("%Y-%m-%d")
+    used = conn.execute("SELECT COUNT(*) AS n FROM story_requests WHERE user_id=? AND day=?", (uid, today)).fetchone()["n"]
+    if STORY_DAILY_LIMIT and used >= STORY_DAILY_LIMIT and uid != ADMIN_ID:
+        await message.answer("ℹ️ Bugungi bepul limit tugadi. Ertaga yana urinib ko‘ring.")
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO story_requests(user_id,ig_username,day,created_at) VALUES(?,?,?,?)",
+            (uid, username, today, datetime.now().isoformat(timespec="seconds")),
+        )
+        req_id = cur.lastrowid
+    await message.answer(f"⏳ <b>@{html.escape(username)}</b> hikoyalari qidirilmoqda...")
+    await bot.send_chat_action(message.chat.id, "upload_video")
+    items, err = await fetch_public_stories(username)
+    if err == "service":
+        with conn:  # xizmat xatosida foydalanuvchi limitidan ayirmaymiz
+            conn.execute("DELETE FROM story_requests WHERE id=?", (req_id,))
+        await message.answer("⚠️ Xizmat vaqtincha ishlamayapti. Birozdan keyin urinib ko‘ring.")
+        import time as _t
+        if ADMIN_ID and _t.time() - _story_last_alert > 3600:
+            _story_last_alert = _t.time()
+            await notify_channel("", "⚠️ «Ko‘rinmas hikoya» API xato qaytardi (kalit, limit yoki URL ni tekshiring). Batafsil logda.")
+        return
+    if err == "private" or items is None:
+        await message.answer("🔒 Akkaunt topilmadi yoki yopiq. Faqat ochiq akkauntlar ishlaydi.")
+        return
+    if not items:
+        await message.answer(f"ℹ️ <b>@{html.escape(username)}</b> da hozir faol hikoya yo‘q (hikoya 24 soat turadi).")
+        return
+    sent = 0
+    for kind, url in items:
+        try:
+            await send_story_item(message, kind, url)
+            sent += 1
+        except Exception:
+            logging.warning("Hikoya elementi yuborilmadi", exc_info=True)
+    if sent:
+        await message.answer(f"✅ {sent} ta hikoya yuborildi.\nYana akkaunt yuborishingiz mumkin yoki menyudan chiqing.")
+    else:
+        with conn:
+            conn.execute("DELETE FROM story_requests WHERE id=?", (req_id,))
+        await message.answer("⚠️ Hikoyalarni yuborib bo‘lmadi. Keyinroq urinib ko‘ring.")
+
+
+# ===================== KATALOG: ILOVALAR va O'YINLAR (admin yuklaydi) =====================
+conn.execute('''CREATE TABLE IF NOT EXISTS catalog (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    file_id TEXT,
+    url TEXT,
+    file_name TEXT,
+    file_size INTEGER,
+    downloads INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+)''')
+conn.commit()
+
+CAT_META = {
+    "app": {"icon": "📲", "title": "Ilovalar", "one": "Ilova"},
+    "game": {"icon": "📥", "title": "O‘yinlar", "one": "O‘yin"},
+}
+CAT_PAGE = 6
+
+
+def human_size(n) -> str:
+    if not n:
+        return ""
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+async def show_catalog(message: types.Message, state: FSMContext, kind: str, page: int = 0):
+    """Katalogni pastki (reply) tugmalar ko'rinishida ko'rsatadi — SMM bo'limidagi kabi."""
+    meta = CAT_META[kind]
+    uid = message.chat.id
+    total = conn.execute("SELECT COUNT(*) AS n FROM catalog WHERE kind=?", (kind,)).fetchone()["n"]
+    if total == 0:
+        await state.clear()
+        await message.answer(
+            f"{meta['icon']} <b>{meta['title']}</b>\n\n🚧 Hozircha bo‘sh. Yaqinda qo‘shiladi 🔜",
+            reply_markup=page2_kb(),
+        )
+        return
+    max_page = (total - 1) // CAT_PAGE
+    page = max(0, min(page, max_page))
+    rows = conn.execute(
+        "SELECT id,name FROM catalog WHERE kind=? ORDER BY id DESC LIMIT ? OFFSET ?",
+        (kind, CAT_PAGE, page * CAT_PAGE),
+    ).fetchall()
+    mapping, btns = {}, []
+    for r in rows:
+        text = f"{meta['icon']} {r['name']}"
+        if text in mapping:
+            text = f"{text} #{r['id']}"
+        mapping[text] = r["id"]
+        btns.append(KB(text=text, style=STYLE_GREEN))
+    keyboard = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    nav = []
+    if page > 0:
+        nav.append(KB(text="⬅️ Oldingi"))
+    if page < max_page:
+        nav.append(KB(text="Keyingi ➡️"))
+    if nav:
+        keyboard.append(nav)
+    keyboard.append([KB(text=BTN_BACK), KB(text=BTN_HOME)])
+    await state.set_state(BotStates.cat_browse)
+    await state.update_data(br_kind=kind, br_page=page, br_map=mapping)
+    await message.answer(
+        f"{meta['icon']} <b>{meta['title']}</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"📦 Jami: <b>{total} ta</b>\n"
+        "👇 Pastdagi tugmalardan birini tanlang — fayl yuboriladi",
+        reply_markup=ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True, input_field_placeholder="Tanlang 👇"),
+    )
+
+
+async def send_catalog_item(target: types.Message, item_id: int) -> bool:
+    row = conn.execute("SELECT * FROM catalog WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        return False
+    meta = CAT_META.get(row["kind"], CAT_META["app"])
+    caption = f"{meta['icon']} <b>{html.escape(row['name'])}</b>"
+    if row["description"]:
+        caption += f"\n\n{html.escape(row['description'])}"
+    if row["file_size"]:
+        caption += f"\n\n📦 Hajmi: {human_size(row['file_size'])}"
+    try:
+        if row["file_id"]:
+            await bot.send_chat_action(target.chat.id, "upload_document")
+            await target.answer_document(row["file_id"], caption=caption)
+        else:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔗 Ochish / Yuklab olish", url=row["url"], style=STYLE_GREEN)]])
+            await target.answer(caption, reply_markup=kb)
+    except Exception:
+        logging.exception("Katalog elementi yuborilmadi")
+        await target.answer("⚠️ Faylni yuborib bo‘lmadi. Admin bilan bog‘laning.")
+        return True
+    with conn:
+        conn.execute("UPDATE catalog SET downloads=downloads+1 WHERE id=?", (item_id,))
+    return True
+
+
+@dp.message(F.text == BTN_APPS)
+async def apps_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await show_catalog(message, state, "app")
+
+
+@dp.message(F.text == BTN_DLGAMES)
+async def dlgames_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await show_catalog(message, state, "game")
+
+
+@dp.callback_query(F.data.startswith("cat_get:"))
+async def cat_get(callback: types.CallbackQuery):
+    """Eski inline tugmalar uchun (moslik)."""
+    try:
+        item_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    if not await send_catalog_item(callback.message, item_id):
+        await callback.answer("Topilmadi (o‘chirilgan bo‘lishi mumkin)", show_alert=True)
+        return
+    await callback.answer("Yuborildi")
+
+
+# ===================== STARS / PREMIUM / DONAT API (uzbek-seen API v3) =====================
+_PURCHASE_TIMES: list = []
+_DONAT_UA = {"User-Agent": "Mozilla/5.0 (compatible; VerixUzBot/1.0)"}
+_DONAT_CACHE = {"ts": 0.0, "data": []}
+DONAT_GAME_NAMES = {"pubgm": "🔫 PUBG Mobile", "mlbb": "⚔️ Mobile Legends"}
+DONAT_PAGE = 10
+
+
+def purchase_rate_ok() -> bool:
+    """Provayder chegarasi: 5 xarid / daqiqa (bitta IP). Pul yechishdan OLDIN tekshiriladi."""
+    now = _tm.time()
+    while _PURCHASE_TIMES and now - _PURCHASE_TIMES[0] > 60:
+        _PURCHASE_TIMES.pop(0)
+    if len(_PURCHASE_TIMES) >= 5:
+        return False
+    _PURCHASE_TIMES.append(now)
+    return True
+
+
+async def donat_api(action: str, **params) -> dict:
+    payload = {"api_key": DONAT_API_KEY, "action": action, **params}
+    session = await get_session()
+    async with session.post(DONAT_API_URL, json=payload, headers=_DONAT_UA) as resp:
+        text = await resp.text()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"JSON emas: {text[:150]}")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Kutilmagan javob: {text[:150]}")
+    return data
+
+
+def _donat_flatten(result) -> list:
+    """Katalogni bir xil ko'rinishga keltiradi. Ikkala format qo'llab-quvvatlanadi:
+    1) [{"game","display_name","need_server","products":[{product_sid,name,price_uzs,category}]}]  (haqiqiy javob)
+    2) [{"game","product_sid","name","price_uzs",...}]  (hujjatdagi misol)."""
+    items = []
+    for g in result or []:
+        if not isinstance(g, dict):
+            continue
+        group = [dict(x, game=g.get("game", x.get("game")), display_name=g.get("display_name"),
+                      need_server=bool(g.get("need_server")))
+                 for x in g["products"] if isinstance(x, dict)] if isinstance(g.get("products"), list) else [g]
+        for x in group:
+            try:
+                price = int(float(x["price_uzs"]))
+                if x.get("product_sid") and x.get("game") and price > 0:
+                    items.append({**x, "price_uzs": price})
+            except (KeyError, TypeError, ValueError):
+                continue
+    return items
+
+
+async def donat_catalog(force: bool = False) -> list:
+    if not force and _DONAT_CACHE["data"] and _tm.time() - _DONAT_CACHE["ts"] < 300:
+        return _DONAT_CACHE["data"]
+    try:
+        session = await get_session()
+        async with session.get(DONAT_API_URL, params={"action": "products", "key": DONAT_API_KEY}, headers=_DONAT_UA) as resp:
+            status = resp.status
+            text = await resp.text()
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("ok") and isinstance(data.get("result"), list):
+            items = _donat_flatten(data["result"])
+            if items:
+                _DONAT_CACHE.update(ts=_tm.time(), data=items, err="")
+                return items
+        _DONAT_CACHE["err"] = f"HTTP {status}: {text[:300]}"
+        logging.warning("Donat katalogi bo'sh/xato: %s", _DONAT_CACHE["err"])
+    except Exception as e:
+        _DONAT_CACHE["err"] = f"{type(e).__name__}: {e}"
+        logging.warning("Donat katalogi olinmadi", exc_info=True)
+    return _DONAT_CACHE["data"]
+
+
+def donat_sell_price(cost: int) -> int:
+    markup = max(int(cost * DONAT_MARKUP_PCT / 100), DONAT_MARKUP_MIN)
+    return ((int(cost) + markup + 99) // 100) * 100
+
+
+async def check_username_api(username: str, quantity: int | None = None):
+    """(True|False|None, ism). True = to'g'ri shaxsiy akkaunt; False = topilmadi/kanal/guruh; None = noma'lum."""
+    try:
+        params = {"username": username.lstrip("@")}
+        if quantity:
+            params["quantity"] = quantity
+        res = await donat_api("check_username", **params)
+    except Exception:
+        return None, ""
+    if res.get("ok"):
+        r = res.get("result") or {}
+        if r.get("valid"):
+            return True, str(r.get("name") or "")
+        if r.get("inconclusive"):
+            return None, ""
+        return False, ""
+    return None, ""
+
+
+async def api_purchase(action: str, idem: str, user_id: int, **params):
+    """('ok', natija) | ('fail', (kod, izoh)) | ('unsure', matn). Tarmoq xatosida bir xil kalit bilan bir marta qayta uriniladi."""
+    for attempt in (1, 2):
+        try:
+            res = await donat_api(action, uid=user_id, idempotency_key=idem, **params)
+        except Exception as e:
+            logging.warning("API xarid xatosi (%s, urinish %s): %s", action, attempt, e)
+            if attempt == 1:
+                await asyncio.sleep(2)
+                continue
+            return "unsure", str(e)
+        if res.get("ok"):
+            return "ok", res.get("result") or {}
+        code = res.get("error_code")
+        desc = str(res.get("description") or res.get("error") or "")
+        if code in (409, 500):
+            return "unsure", f"{code} {desc}"
+        return "fail", (code, desc)
+    return "unsure", ""
+
+
+async def _finish_api_order(callback, user, order_id: int, price: int, kind: str, info, *, tag: str, title: str,
+                            detail: str, sync: bool, done_text: str):
+    """Xarid natijasiga qarab: muvaffaqiyat / pulni qaytarish / tekshiruvga qoldirish."""
+    uname = f"@{html.escape(user.username)}" if user.username else "ko‘rsatilmagan"
+    if kind == "ok":
+        res = info if isinstance(info, dict) else {}
+        cost = res.get("price_uzs") if isinstance(res.get("price_uzs"), (int, float)) else None
+        prov_id = str(res.get("order_id") or "")
+        with conn:
+            conn.execute("UPDATE orders SET status=?, provider_order_id=?, provider_cost=? WHERE id=?",
+                         ("done" if sync else "processing", prov_id, int(cost) if cost is not None else None, order_id))
+        line = "━━━━━━━━━━━━━━━\n"
+        await notify_channel(
+            ORDER_CHANNEL,
+            f"{tag} <b>{html.escape(title.upper())} № {order_id}</b>\n" + line +
+            f"👤 <b>Buyurtmachi:</b> {html.escape(user.full_name or '—')}\n🔗 <b>Username:</b> {uname}\n"
+            f"🆔 <b>ID:</b> <code>{user.id}</code>\n📅 <b>Sana:</b> {now_uz()}\n" + line + detail +
+            f"💰 <b>Summa:</b> {fmt(price)} so‘m\n" + line +
+            ("📌 <b>Holat:</b> ✅ Bajarildi" if sync else "📌 <b>Holat:</b> ⚙️ Bajarilmoqda"),
+        )
+        bal_after = res.get("bal_after")
+        admin_line = ""
+        if cost is not None:
+            profit = price - int(cost)
+            admin_line = f"💹 № {order_id}: sotildi {fmt(price)} • tannarx {fmt(int(cost))} • foyda <b>{fmt(profit)}</b> so‘m"
+            if profit < 0:
+                admin_line += " ⚠️ ZARAR! Narxni tekshiring."
+        if isinstance(bal_after, (int, float)):
+            admin_line += f"\n🏦 Provayder balansi: <b>{fmt(int(bal_after))}</b> so‘m"
+            if bal_after < DONAT_LOW_BALANCE:
+                admin_line += " ⚠️ kam qoldi, to‘ldiring!"
+        if admin_line:
+            await notify_channel("", admin_line)
+        await callback.message.edit_text(
+            f"🎉 <b>{done_text}</b>\n\nBuyurtma raqami: <b>#{order_id}</b>\nYechildi: <b>{fmt(price)} so‘m</b>\n"
+            f"Qolgan balans: <b>{fmt(get_balance(user.id))} so‘m</b>"
+            + ("" if sync else "\n\n⏱ Odatda 1–5 daqiqa. Tugagach xabar beraman.")
+        )
+        await callback.message.answer("🎉")
+        await callback.answer("Buyurtma qabul qilindi")
+        return
+    if kind == "fail":
+        code, desc = info
+        with conn:
+            conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, user.id))
+            conn.execute("UPDATE orders SET status='failed' WHERE id=?", (order_id,))
+        if code in (401, 402):
+            await notify_channel("", f"⚠️ <b>Provayder xatosi {code}</b> ({html.escape(title)} № {order_id})\n"
+                                     f"<code>{html.escape(desc[:200])}</code>\n"
+                                     + ("API kalit noto‘g‘ri." if code == 401 else "Provayder balansi yetarli emas — to‘ldiring!"))
+        reason = {400: "Ma’lumotlar noto‘g‘ri (username yoki ID). Tekshirib qayta urinib ko‘ring.",
+                  429: "Hozir buyurtmalar ko‘p. 1 daqiqadan keyin urinib ko‘ring.",
+                  502: "Provayder xatosi."}.get(code, "Xizmat vaqtincha mavjud emas.")
+        await callback.message.edit_text(f"⚠️ Buyurtma bajarilmadi. {reason}\n💰 Pul balansingizga qaytarildi.")
+        await callback.answer()
+        return
+    # unsure: pul holati noma'lum — avtomatik qaytarmaymiz (ikki marta yuborish xavfi)
+    with conn:
+        conn.execute("UPDATE orders SET status='review' WHERE id=?", (order_id,))
+    await notify_channel("", f"🔎 <b>Tekshirish kerak:</b> {html.escape(title)} № {order_id}\n"
+                             f"Foydalanuvchi: <code>{user.id}</code>, summa {fmt(price)} so‘m\n<code>{html.escape(str(info)[:200])}</code>\n"
+                             f"Provayder tarixini tekshiring: kalit vx-…-{order_id}")
+    await callback.message.edit_text("⏳ Buyurtma tekshirilmoqda. Natija haqida tez orada xabar beramiz. Pulingiz xavfsiz.")
+    await callback.answer()
+
+
+# ===================== HAMYON API: karta orqali avto-to'lov =====================
+conn.execute('''CREATE TABLE IF NOT EXISTS hamyon_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payment_id TEXT UNIQUE,
+    order_id TEXT,
+    user_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    card TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    raw TEXT
+)''')
+conn.commit()
+
+HM_QUICK = (5000, 10000, 20000, 50000, 100000)
+_HM_PAID = {"paid", "success", "succeeded", "completed", "complete", "done", "confirmed", "approved", "ok"}
+_HM_CANCEL = {"cancel", "canceled", "cancelled", "expired", "failed", "fail", "rejected", "timeout", "error"}
+_HM_ALERT_TS = [0.0]
+
+
+def _hm_dig(data, keys):
+    """JSON ichidan (ichma-ich bo'lsa ham) birinchi mos kalit qiymatini topadi."""
+    keys = [k.lower() for k in keys]
+    if isinstance(data, dict):
+        for k in keys:
+            for dk, dv in data.items():
+                if str(dk).lower() == k and isinstance(dv, (str, int, float)) and not isinstance(dv, bool) and str(dv) != "":
+                    return dv
+        for dv in data.values():
+            r = _hm_dig(dv, keys)
+            if r is not None:
+                return r
+    elif isinstance(data, list):
+        for dv in data:
+            r = _hm_dig(dv, keys)
+            if r is not None:
+                return r
+    return None
+
+
+def hm_parse_create(data):
+    """To'lov yaratish javobidan kerakli maydonlarni oladi: (payment_id, karta, summa). Topilmasa None."""
+    if not isinstance(data, dict):
+        return None
+    status = str(_hm_dig(data, ["status"]) or "").lower()
+    if data.get("error") or data.get("ok") is False or data.get("success") is False or status in _HM_CANCEL:
+        return None
+    pid = _hm_dig(data, ["payment_id", "paymentid", "invoice_id", "transaction_id", "trans_id", "id"])
+    card = _hm_dig(data, ["card_number", "cardnumber", "card", "card_num", "pan", "requisite", "number"])
+    amount = _hm_dig(data, ["amount", "pay_amount", "total", "sum", "summa"])
+    if pid is None or card is None:
+        return None
+    digits = "".join(c for c in str(card) if c.isdigit())
+    card_txt = " ".join(digits[i:i + 4] for i in range(0, len(digits), 4)) if len(digits) in (16, 19) else str(card)
+    try:
+        amount = int(float(amount)) if amount is not None else None
+    except (TypeError, ValueError):
+        amount = None
+    return {"payment_id": str(pid), "card": card_txt, "amount": amount}
+
+
+def hm_parse_status(data):
+    """('paid'|'cancel'|'pending', summa|None)"""
+    if not isinstance(data, dict):
+        return "pending", None
+    if data.get("paid") is True:
+        st = "paid"
+    else:
+        raw = str(_hm_dig(data, ["status", "state", "payment_status"]) or "").lower()
+        st = "paid" if raw in _HM_PAID else ("cancel" if raw in _HM_CANCEL else "pending")
+    amount = _hm_dig(data, ["amount", "paid_amount", "sum", "total"])
+    try:
+        amount = int(float(amount)) if amount is not None else None
+    except (TypeError, ValueError):
+        amount = None
+    return st, amount
+
+
+async def hamyon_request(method: str, path: str, params: dict):
+    session = await get_session()
+    url = HAMYON_URL.rstrip("/") + path
+    if method == "POST":
+        req = session.post(url, data=params, headers=_DONAT_UA)
+    else:
+        req = session.get(url, params=params, headers=_DONAT_UA)
+    async with req as resp:
+        text = await resp.text()
+        status = resp.status
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = {"_raw": text[:300]}
+    return status, data
+
+
+async def hamyon_status_of(payment_id: str):
+    st, data = await hamyon_request("GET", "/payment/status",
+                                    {"payment_id": payment_id, "shop_id": HAMYON_SHOP_ID, "shop_key": HAMYON_SHOP_KEY})
+    return hm_parse_status(data), st, data
+
+
+def _hm_credit(row_id: int, user_id: int, amount: int) -> bool:
+    """Bir marta (atomar) balansga qo'shadi."""
+    with conn:
+        cur = conn.execute("UPDATE hamyon_payments SET status='paid' WHERE id=? AND status='pending'", (row_id,))
+        if cur.rowcount != 1:
+            return False
+        conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount, user_id))
+    return True
+
+
+async def _hm_check_row(row, notify: bool = True) -> str:
+    """Bitta to'lovni tekshiradi. 'paid' | 'cancel' | 'pending' | 'error'."""
+    try:
+        (state, paid_amount), http, data = await hamyon_status_of(row["payment_id"])
+    except Exception:
+        logging.warning("Hamyon status so'rovi bajarilmadi", exc_info=True)
+        return "error"
+    if http >= 400 and state == "pending":
+        if _tm.time() - _HM_ALERT_TS[0] > 1800:
+            _HM_ALERT_TS[0] = _tm.time()
+            await notify_channel("", f"⚠️ <b>Hamyon status</b> HTTP {http}\n<code>{html.escape(str(data)[:300])}</code>")
+        return "error"
+    uid, amount = row["user_id"], row["amount"]
+    if state == "paid":
+        if paid_amount is not None and abs(paid_amount - amount) > 1:
+            await notify_channel("", f"⚠️ <b>Hamyon: summa mos emas</b> (to‘lov #{row['id']})\nKutilgan {fmt(amount)}, keldi {fmt(paid_amount)}. Qo‘lda tekshiring.")
+            return "error"
+        if _hm_credit(row["id"], uid, amount):
+            u = conn.execute("SELECT username, full_name FROM users WHERE user_id=?", (uid,)).fetchone()
+            uname = f"@{html.escape(u['username'])}" if u and u["username"] else "ko‘rsatilmagan"
+            if notify:
+                await bot.send_message(uid, f"✅ <b>To‘lov qabul qilindi!</b>\n💰 +{fmt(amount)} so‘m\n💳 Balansingiz: <b>{fmt(get_balance(uid))} so‘m</b>")
+            await notify_channel(ORDER_CHANNEL,
+                                 f"💳 <b>KARTA TO‘LOVI № {row['id']}</b>\n━━━━━━━━━━━━━━━\n"
+                                 f"👤 {html.escape((u['full_name'] if u else '') or '—')} ({uname}) • <code>{uid}</code>\n"
+                                 f"💰 Summa: <b>{fmt(amount)} so‘m</b>\n📅 {now_uz()}")
+        return "paid"
+    if state == "cancel":
+        with conn:
+            cur = conn.execute("UPDATE hamyon_payments SET status='cancel' WHERE id=? AND status='pending'", (row["id"],))
+        if cur.rowcount == 1 and notify:
+            await bot.send_message(uid, "⚠️ To‘lov bekor qilindi yoki vaqti tugadi. Pul yechilgan bo‘lsa, admin bilan bog‘laning.")
+        return "cancel"
+    return "pending"
+
+
+async def hamyon_status_worker():
+    """Har 10 soniyada ochiq to'lovlarni tekshiradi (webhook va ochiq server kerak emas)."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            limit_ts = (datetime.now() - timedelta(minutes=30)).isoformat(timespec="seconds")
+            with conn:
+                conn.execute("UPDATE hamyon_payments SET status='expired' WHERE status='pending' AND created_at < ?", (limit_ts,))
+            rows = conn.execute("SELECT * FROM hamyon_payments WHERE status='pending' ORDER BY id LIMIT 20").fetchall()
+            for r in rows:
+                await _hm_check_row(r)
+                await asyncio.sleep(1)
+        except Exception:
+            logging.exception("Hamyon kuzatuvchisi xatosi")
+        await asyncio.sleep(10)
+
+
+def hamyon_amount_keyboard():
+    btns = [IB(text=f"{fmt(a)} so‘m", callback_data=f"hmamt:{a}") for a in HM_QUICK if HAMYON_MIN <= a <= HAMYON_MAX]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
+
+
+async def _hamyon_create(chat_target, user, amount: int):
+    if not HAMYON_SHOP_ID or not HAMYON_SHOP_KEY:
+        await chat_target.answer("🚧 <b>Tez orada!</b>\n\n💳 Karta orqali avto-to‘ldirish yaqinda qo‘shiladi 🔜")
+        return
+    if not HAMYON_MIN <= amount <= HAMYON_MAX:
+        await chat_target.answer(f"⚠️ Summa {fmt(HAMYON_MIN)} dan {fmt(HAMYON_MAX)} so‘mgacha bo‘lsin.")
+        return
+    open_n = conn.execute("SELECT COUNT(*) AS n FROM hamyon_payments WHERE user_id=? AND status='pending'", (user.id,)).fetchone()["n"]
+    if open_n >= 3:
+        await chat_target.answer("⏳ Sizda yakunlanmagan to‘lovlar bor. Birozdan keyin qayta urinib ko‘ring.")
+        return
+    info, last = None, ""
+    for attempt in range(4):
+        # Hamyon bir xil summali ikkita ochiq to'lovni qabul qilmasligi mumkin: kerak bo'lsa 1–100 so'm qo'shamiz
+        try_amount = amount + (random.randint(1, 100) if attempt else 0)
+        order_id = f"vx{user.id}_{int(_tm.time())}_{random.randint(100, 999)}"
+        try:
+            http, data = await hamyon_request("POST", "/payment/create",
+                                              {"shop_id": HAMYON_SHOP_ID, "shop_key": HAMYON_SHOP_KEY, "amount": try_amount, "order_id": order_id})
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            break
+        last = f"HTTP {http}: {str(data)[:300]}"
+        info = hm_parse_create(data)
+        if info:
+            info["asked"] = try_amount
+            info["order_id"] = order_id
+            info["raw"] = str(data)[:500]
+            break
+        if not any(w in last.lower() for w in ("amount", "summa", "open", "busy", "exist", "duplicate", "band", "mavjud", "ochiq")):
+            break
+    if not info:
+        logging.warning("Hamyon to'lov yaratilmadi: %s", last)
+        if _tm.time() - _HM_ALERT_TS[0] > 600:
+            _HM_ALERT_TS[0] = _tm.time()
+            await notify_channel("", f"⚠️ <b>Hamyon: to‘lov yaratilmadi</b>\n<code>{html.escape(last[:400])}</code>")
+        await chat_target.answer("⚠️ Hozir kartani olib bo‘lmadi. Birozdan keyin urinib ko‘ring yoki boshqa usuldan foydalaning.")
+        return
+    pay_amount = info["amount"] or info["asked"]
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO hamyon_payments(payment_id,order_id,user_id,amount,card,status,created_at,raw) VALUES(?,?,?,?,?,'pending',?,?)",
+            (info["payment_id"], info["order_id"], user.id, pay_amount, info["card"], datetime.now().isoformat(timespec="seconds"), info["raw"]),
+        )
+        row_id = cur.lastrowid
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔄 To‘lovni tekshirish", callback_data=f"hmchk:{row_id}")]])
+    await chat_target.answer(
+        "💳 <b>To‘lov kartasi</b>\n━━━━━━━━━━━━━━━\n"
+        f"🏦 Karta: <code>{html.escape(info['card'])}</code>\n"
+        f"💰 O‘tkazma summasi: <b>{fmt(pay_amount)} so‘m</b>\n"
+        "⏱ Muddat: ~5 daqiqa\n━━━━━━━━━━━━━━━\n"
+        "⚠️ Summani <b>aniq shu miqdorda</b> o‘tkazing, aks holda to‘lov topilmaydi.\n"
+        "✅ To‘lov tushishi bilan balansingiz <b>avtomatik</b> to‘ladi.",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "topup_hamyon")
+async def hamyon_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.hamyon_amount)
+    await callback.message.answer(
+        "💳 <b>Karta orqali to‘ldirish</b>\n━━━━━━━━━━━━━━━\n"
+        "🤖 To‘lov avtomatik tasdiqlanadi.\n"
+        f"Summani tanlang yoki o‘zingiz yozing ({fmt(HAMYON_MIN)} – {fmt(HAMYON_MAX)} so‘m) 👇",
+        reply_markup=hamyon_amount_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("hmamt:"))
+async def hamyon_amount_chosen(callback: types.CallbackQuery, state: FSMContext):
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    await state.clear()
+    await callback.answer()
+    await _hamyon_create(callback.message, callback.from_user, amount)
+
+
+@dp.callback_query(F.data.startswith("hmchk:"))
+async def hamyon_check_cb(callback: types.CallbackQuery):
+    try:
+        rid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    row = conn.execute("SELECT * FROM hamyon_payments WHERE id=? AND user_id=?", (rid, callback.from_user.id)).fetchone()
+    if not row:
+        await callback.answer("To‘lov topilmadi", show_alert=True)
+        return
+    if row["status"] == "paid":
+        await callback.answer("✅ Bu to‘lov allaqachon qabul qilingan", show_alert=True)
+        return
+    res = await _hm_check_row(row)
+    if res == "pending":
+        await callback.answer("⏳ To‘lov hali tushmadi. Summani aniq o‘tkazganingizni tekshiring.", show_alert=True)
+    elif res == "error":
+        await callback.answer("Hozir tekshirib bo‘lmadi, birozdan keyin qayta urinib ko‘ring.", show_alert=True)
+    else:
+        await callback.answer()
+
+
+@dp.message(Command("hamyontest"), F.from_user.id == ADMIN_ID)
+async def admin_hamyon_test(message: types.Message, command: CommandObject):
+    """Admin: Hamyon API ning haqiqiy javobini ko'rish (balansga hech narsa qo'shilmaydi)."""
+    arg = (command.args or "").strip()
+    amount = int(arg) if arg.isdigit() else 1000
+    try:
+        http, data = await hamyon_request("POST", "/payment/create",
+                                          {"shop_id": HAMYON_SHOP_ID, "shop_key": HAMYON_SHOP_KEY, "amount": amount,
+                                           "order_id": f"test{int(_tm.time())}"})
+    except Exception as e:
+        await message.answer(f"⚠️ So‘rov bajarilmadi: {html.escape(str(e)[:300])}")
+        return
+    info = hm_parse_create(data)
+    await message.answer(f"📤 <b>create</b> HTTP {http}\n<code>{html.escape(str(data)[:1200])}</code>\n\n"
+                         f"🔎 Tushunilgan: <code>{html.escape(str(info))}</code>")
+    if info:
+        try:
+            (st, amt), http2, d2 = await hamyon_status_of(info["payment_id"])
+            await message.answer(f"📤 <b>status</b> HTTP {http2}\n<code>{html.escape(str(d2)[:800])}</code>\n\n🔎 Holat: <b>{st}</b>, summa: {amt}")
+        except Exception as e:
+            await message.answer(f"⚠️ Status so‘rovi bajarilmadi: {html.escape(str(e)[:300])}")
+
+
+# ===================== TELEGRAM STARS =====================
+STARS_PACKS = (50, 100, 300, 500, 1000)
+STARS_MIN = int(os.getenv("STARS_MIN", "50"))
+STARS_MAX = int(os.getenv("STARS_MAX", "10000"))
+STARS_PRICE_100_DEFAULT = int(os.getenv("STARS_PRICE_100", "24000"))  # 100 stars narxi (so'm)
+
+
+def stars_price_100() -> int:
+    v = get_setting("stars_price_100")
+    return int(v) if v and v.isdigit() else STARS_PRICE_100_DEFAULT
+
+
+def stars_price(n: int) -> int:
+    return (n * stars_price_100() + 99) // 100
+
+
+def stars_keyboard():
+    rows = [[IB(text="✍️ Miqdorni qo‘lda kiritish", callback_data="stars_custom")]]
+    for n in STARS_PACKS:
+        rows.append([IB(text=f"⭐ {fmt(n)} stars - {fmt(stars_price(n))} so‘m", callback_data=f"stars:{n}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(F.text == BTN_STARS)
+async def stars_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "⭐ <b>Telegram Stars</b>\n━━━━━━━━━━━━━━━\n"
+        f"💰 100 stars = <b>{fmt(stars_price(100))} so‘m</b>\n"
+        "Kerakli stars miqdorini tanlang yoki o‘zingiz yozing 👇",
+        reply_markup=stars_keyboard(),
+    )
+
+
+async def _stars_ask_user(message: types.Message, state: FSMContext, n: int):
+    price = stars_price(n)
+    await state.clear()
+    await state.update_data(stars_n=n, stars_price=price)
+    await state.set_state(BotStates.stars_user)
+    await message.answer(
+        f"⭐ <b>{fmt(n)} stars</b> — <b>{fmt(price)} so‘m</b>\n\n"
+        "Stars yuboriladigan akkauntning <b>@username</b> ini yozing (masalan: @username):"
+    )
+
+
+@dp.callback_query(F.data == "stars_custom")
+async def stars_custom_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.stars_custom)
+    await callback.message.answer(f"✍️ Stars miqdorini yozing ({STARS_MIN} – {fmt(STARS_MAX)}):")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("stars:"))
+async def stars_chosen(callback: types.CallbackQuery, state: FSMContext):
+    try:
+        n = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        n = 0
+    if not STARS_MIN <= n <= STARS_MAX:
+        await callback.answer("Miqdor noto‘g‘ri", show_alert=True)
+        return
+    await _stars_ask_user(callback.message, state, n)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cancel_stars")
+async def cancel_stars(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Buyurtma bekor qilindi.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_stars")
+async def confirm_stars(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    data = await state.get_data()
+    n, target, price = data.get("stars_n"), data.get("stars_user"), data.get("stars_price")
+    if not isinstance(n, int) or not target or not isinstance(price, int):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()  # ikki marta bosishdan himoya
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, f"stars_{n}", f"⭐ Telegram Stars — {fmt(n)} ta", n, target, price, "processing",
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    kind, info = await api_purchase("stars", f"vx-stars-{order_id}", user.id, username=target.lstrip("@"), quantity=n)
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="🌟", title="Stars buyurtma",
+        detail=f"⭐ <b>Miqdor:</b> {fmt(n)} stars\n🎯 <b>Akkaunt:</b> {html.escape(target)}\n", sync=True,
+        done_text=f"{fmt(n)} stars {target} akkauntiga yuborildi!",
+    )
+
+
+# ===================== SMM-PANEL API (xizmatlarni o'qish) =====================
+_SMM_PLATFORMS = ("instagram", "telegram", "youtube", "tiktok", "facebook", "twitter", "spotify", "snapchat")
+
+
+async def smm_api(action: str, **params):
+    """Standart SMM-panel API v2: POST {key, action, ...}. JSON qaytaradi."""
+    session = await get_session()
+    async with session.post(SMM_API_URL, data={"key": SMM_API_KEY, "action": action, **params}) as resp:
+        text = await resp.text()
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"JSON emas (HTTP {resp.status}): {text[:200]}")
+
+
+def smm_platform_of(item: dict) -> str:
+    t = f"{item.get('category', '')} {item.get('name', '')}".lower()
+    if "stars" in t:
+        return "stars"
+    for p in _SMM_PLATFORMS:
+        if p in t:
+            return p
+    return "boshqa"
+
+
+@dp.message(Command("smmsync"), F.from_user.id == ADMIN_ID)
+async def admin_smm_sync(message: types.Message):
+    """Admin: provayderdagi xizmatlar ro'yxatini va balansni oladi, smm_services.json fayl qilib yuboradi (kalitsiz)."""
+    if not SMM_API_URL:
+        await message.answer(
+            "⚠️ <b>SMM_API_URL</b> kiritilmagan.\n"
+            "Panel saytidagi «API» sahifasidan manzilni oling (odatda <code>https://sayt.com/api/v2</code>) "
+            "va kodda (yoki .env da) <code>SMM_API_URL</code> ga yozing."
+        )
+        return
+    await message.answer("⏳ Provayderdan xizmatlar olinmoqda...")
+    try:
+        balance = await smm_api("balance")
+        services = await smm_api("services")
+    except Exception as e:
+        logging.exception("SMM API so'rovi bajarilmadi")
+        await message.answer(f"⚠️ So‘rov bajarilmadi: {html.escape(str(e)[:300])}")
+        return
+    if not isinstance(services, list):
+        await message.answer(f"⚠️ Kutilmagan javob: {html.escape(str(services)[:400])}")
+        return
+    counts: dict = {}
+    for it in services:
+        if isinstance(it, dict):
+            counts[smm_platform_of(it)] = counts.get(smm_platform_of(it), 0) + 1
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smm_services.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(services, f, ensure_ascii=False, indent=1)
+    bal_txt = html.escape(str(balance)[:120])
+    summary = "\n".join(f"• {k}: {v} ta" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+    await message.answer_document(
+        FSInputFile(path),
+        caption=(f"✅ Jami xizmat: <b>{len(services)}</b>\n💰 Balans: <code>{bal_txt}</code>\n\n{summary}\n\n"
+                 "Bu faylni (kalit yo‘q) Claude'ga yuboring."),
+    )
+
+
+@dp.message(Command("smmbalance"), F.from_user.id == ADMIN_ID)
+async def admin_smm_balance(message: types.Message):
+    try:
+        res = await smm_api("balance")
+    except Exception as e:
+        await message.answer(f"⚠️ So‘rov bajarilmadi: {html.escape(str(e)[:300])}")
+        return
+    await message.answer(f"💰 SMM provayder balansi:\n<code>{html.escape(str(res)[:200])}</code>")
+
+
+@dp.message(Command("smmprices"), F.from_user.id == ADMIN_ID)
+async def admin_smm_prices(message: types.Message):
+    """Admin: barcha SMM xizmatlari narxlari ro'yxati (1000 ta uchun)."""
+    parts, cur = [], f"💰 <b>SMM narxlari (1000 ta)</b> — eng kam narx: {fmt(smm_floor())} so‘m\n\n"
+    for k, v in SMM_SERVICES.items():
+        if v.get("free"):
+            continue
+        mark = " ✏️" if get_setting(f"smm_price_{k}") else ""
+        row = f"<code>{k}</code> {html.escape(v['name'])}\n   tannarx {fmt(int(v['rate']))} → <b>{fmt(smm_per_1000(v))}</b>{mark}\n"
+        if len(cur) + len(row) > 3500:
+            parts.append(cur)
+            cur = ""
+        cur += row
+    cur += ("\nO‘zgartirish:\n<code>/setsmm tg_views 6000</code> — bitta xizmat narxi\n"
+            "<code>/setsmm tg_views reset</code> — avtomatik narxga qaytarish\n"
+            "<code>/smmfloor 5000</code> — eng kam narxni o‘zgartirish (✏️ qo‘lda qo‘yilganlarga ta’sir qilmaydi)")
+    parts.append(cur)
+    for part in parts:
+        await message.answer(part)
+
+
+@dp.message(Command("setsmm"), F.from_user.id == ADMIN_ID)
+async def admin_set_smm(message: types.Message, command: CommandObject):
+    args = (command.args or "").split()
+    if len(args) != 2 or args[0] not in SMM_SERVICES or SMM_SERVICES[args[0]].get("free"):
+        await message.answer("Foydalanish: <code>/setsmm kalit narx</code> yoki <code>/setsmm kalit reset</code>\nKalitlar: /smmprices")
+        return
+    key, val = args
+    if val.lower() == "reset":
+        with conn:
+            conn.execute("DELETE FROM settings WHERE key=?", (f"smm_price_{key}",))
+        await message.answer(f"✅ {key}: avtomatik narxga qaytdi — {fmt(smm_per_1000(SMM_SERVICES[key]))} so‘m / 1000 ta")
+        return
+    if not val.isdigit() or int(val) < 100:
+        await message.answer("⚠️ Narx butun son bo‘lsin (kamida 100).")
+        return
+    set_setting(f"smm_price_{key}", int(val))
+    rate = int(SMM_SERVICES[key]["rate"])
+    warn = "\n⚠️ Bu narx tannarxdan past — zarar bo‘ladi!" if int(val) < rate else ""
+    await message.answer(f"✅ {key}: <b>{fmt(int(val))}</b> so‘m / 1000 ta (tannarx {fmt(rate)}){warn}")
+
+
+@dp.message(Command("setsmmbulk"), F.from_user.id == ADMIN_ID)
+async def admin_set_smm_bulk(message: types.Message, command: CommandObject):
+    """Bir xabarda bir nechta narx: birinchi qatorda /setsmmbulk, keyingi qatorlarda «kalit narx»."""
+    lines = [ln.strip() for ln in (command.args or "").replace(";", "\n").splitlines() if ln.strip()]
+    if not lines:
+        await message.answer("Foydalanish:\n<code>/setsmmbulk\nig_like_cheap 6500\nig_views 5000</code>")
+        return
+    ok, bad = [], []
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) != 2 or parts[0] not in SMM_SERVICES or SMM_SERVICES[parts[0]].get("free"):
+            bad.append(ln)
+            continue
+        key, val = parts
+        if val.lower() == "reset":
+            with conn:
+                conn.execute("DELETE FROM settings WHERE key=?", (f"smm_price_{key}",))
+            ok.append(f"{key}: avtomatik")
+        elif val.isdigit() and int(val) >= 100:
+            set_setting(f"smm_price_{key}", int(val))
+            low = " ⚠️ tannarxdan past!" if int(val) < int(SMM_SERVICES[key]["rate"]) else ""
+            ok.append(f"{key}: {fmt(int(val))}{low}")
+        else:
+            bad.append(ln)
+    text = f"✅ O‘zgartirildi: {len(ok)} ta\n" + "\n".join(ok)
+    if bad:
+        text += "\n\n⚠️ Tushunilmadi:\n" + "\n".join(html.escape(b) for b in bad)
+    await message.answer(text)
+
+
+@dp.message(Command("smmfloor"), F.from_user.id == ADMIN_ID)
+async def admin_smm_floor(message: types.Message, command: CommandObject):
+    arg = (command.args or "").strip().replace(" ", "")
+    if arg.isdigit() and int(arg) >= 100:
+        set_setting("smm_floor", int(arg))
+        await message.answer(f"✅ Eng kam narx: {fmt(int(arg))} so‘m / 1000 ta")
+        return
+    await message.answer(f"Hozir: {fmt(smm_floor())} so‘m / 1000 ta\nO‘zgartirish: <code>/smmfloor 5000</code>")
+
+
+@dp.message(Command("setstars"), F.from_user.id == ADMIN_ID)
+async def admin_set_stars(message: types.Message, command: CommandObject):
+    """/setstars 25000  -> 100 stars narxi 25 000 so'm"""
+    arg = (command.args or "").strip().replace(" ", "")
+    if arg.isdigit() and int(arg) >= 1000:
+        set_setting("stars_price_100", int(arg))
+        await message.answer(f"✅ 100 stars = {fmt(int(arg))} so‘m. (1 star = {int(arg) / 100:.0f} so‘m)")
+        return
+    await message.answer(
+        f"⭐ Hozir: 100 stars = {fmt(stars_price_100())} so‘m\n"
+        "O‘zgartirish: <code>/setstars 25000</code>"
+    )
+
+
+# ===================== RAQAM OLISH (Uzbek Seen num_api_v2) =====================
+conn.execute('''CREATE TABLE IF NOT EXISTS numbers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    provider_order_id TEXT,
+    hash_code TEXT,
+    country TEXT NOT NULL,
+    server INTEGER NOT NULL,
+    number TEXT,
+    price INTEGER NOT NULL,
+    cost INTEGER,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    code TEXT,
+    created_at TEXT NOT NULL
+)''')
+conn.commit()
+
+NUM_SERVERS = (1, 2, 3, 4)
+NUM_PAGE = 10
+NUM_TOP = ("UZ", "US", "RU", "GB", "DE", "TR", "KZ", "UA", "IN", "ID", "AE", "PL", "FR", "ES", "IT")
+NUM_COUNTRY_NAMES = {
+    "AF": "Afghanistan", "AL": "Albania", "DZ": "Algeria", "AR": "Argentina", "AM": "Armenia", "AU": "Australia",
+    "AT": "Austria", "AZ": "Azerbaijan", "BH": "Bahrain", "BD": "Bangladesh", "BY": "Belarus", "BE": "Belgium",
+    "BJ": "Benin", "BO": "Bolivia", "BA": "Bosnia", "BR": "Brazil", "BG": "Bulgaria", "KH": "Cambodia",
+    "CM": "Cameroon", "CA": "Canada", "CL": "Chile", "CN": "China", "CO": "Colombia", "CR": "Costa Rica",
+    "HR": "Croatia", "CY": "Cyprus", "CZ": "Czechia", "DK": "Denmark", "DO": "Dominican Rep.", "EC": "Ecuador",
+    "EG": "Egypt", "SV": "El Salvador", "EE": "Estonia", "ET": "Ethiopia", "FI": "Finland", "FR": "France",
+    "GE": "Georgia", "DE": "Germany", "GH": "Ghana", "GR": "Greece", "GT": "Guatemala", "GN": "Guinea",
+    "HT": "Haiti", "HN": "Honduras", "HK": "Hong Kong", "HU": "Hungary", "IN": "India", "ID": "Indonesia",
+    "IR": "Iran", "IQ": "Iraq", "IE": "Ireland", "IL": "Israel", "IT": "Italy", "CI": "Ivory Coast",
+    "JM": "Jamaica", "JP": "Japan", "JO": "Jordan", "KZ": "Kazakhstan", "KE": "Kenya", "KW": "Kuwait",
+    "KG": "Kyrgyzstan", "LA": "Laos", "LV": "Latvia", "LB": "Lebanon", "LT": "Lithuania", "MG": "Madagascar",
+    "MY": "Malaysia", "ML": "Mali", "MX": "Mexico", "MD": "Moldova", "MN": "Mongolia", "MA": "Morocco",
+    "MM": "Myanmar", "NP": "Nepal", "NL": "Netherlands", "NZ": "New Zealand", "NI": "Nicaragua", "NE": "Niger",
+    "NG": "Nigeria", "NO": "Norway", "OM": "Oman", "PK": "Pakistan", "PA": "Panama", "PY": "Paraguay",
+    "PE": "Peru", "PH": "Philippines", "PL": "Poland", "PT": "Portugal", "QA": "Qatar", "RO": "Romania",
+    "RU": "Russia", "SA": "Saudi Arabia", "SN": "Senegal", "RS": "Serbia", "SG": "Singapore", "SK": "Slovakia",
+    "SI": "Slovenia", "ZA": "South Africa", "KR": "South Korea", "ES": "Spain", "LK": "Sri Lanka", "SD": "Sudan",
+    "SE": "Sweden", "CH": "Switzerland", "TW": "Taiwan", "TJ": "Tajikistan", "TZ": "Tanzania", "TH": "Thailand",
+    "TR": "Turkey", "TM": "Turkmenistan", "UG": "Uganda", "UA": "Ukraine", "AE": "United Arab Emirates",
+    "GB": "United Kingdom", "US": "USA", "UY": "Uruguay", "UZ": "Uzbekistan", "VE": "Venezuela", "VN": "Vietnam",
+    "YE": "Yemen", "ZM": "Zambia", "ZW": "Zimbabwe",
+}
+for _pair in ("AD:Andorra,AG:Antigua and Barbuda,AI:Anguilla,AO:Angola,AS:American Samoa,AW:Aruba,AX:Aland Islands,BB:Barbados,BF:Burkina Faso,BI:Burundi,BL:Saint Barthelemy,BM:Bermuda,BN:Brunei,BQ:Caribbean Netherlands,BS:Bahamas,BT:Bhutan,BW:Botswana,BZ:Belize,CD:DR Congo,CF:Central African Rep.,CG:Congo,CK:Cook Islands,CU:Cuba,CV:Cape Verde,CW:Curacao,DJ:Djibouti,DM:Dominica,EH:Western Sahara,ER:Eritrea,FJ:Fiji,FK:Falkland Islands,FM:Micronesia,FO:Faroe Islands,GA:Gabon,GD:Grenada,GF:French Guiana,GG:Guernsey,GI:Gibraltar,GL:Greenland,GM:Gambia,GP:Guadeloupe,GQ:Equatorial Guinea,GU:Guam,GW:Guinea-Bissau,GY:Guyana,IM:Isle of Man,IS:Iceland,JE:Jersey,KI:Kiribati,KM:Comoros,KN:Saint Kitts and Nevis,KP:North Korea,KY:Cayman Islands,LC:Saint Lucia,LI:Liechtenstein,LR:Liberia,LS:Lesotho,LU:Luxembourg,LY:Libya,MC:Monaco,ME:Montenegro,MF:Saint Martin,MH:Marshall Islands,MK:North Macedonia,MO:Macao,MP:Northern Mariana Islands,MQ:Martinique,MR:Mauritania,MS:Montserrat,MT:Malta,MU:Mauritius,MV:Maldives,MW:Malawi,MZ:Mozambique,NA:Namibia,NC:New Caledonia,NF:Norfolk Island,NR:Nauru,NU:Niue,PF:French Polynesia,PG:Papua New Guinea,PM:Saint Pierre,PR:Puerto Rico,PS:Palestine,PW:Palau,RE:Reunion,RW:Rwanda,SB:Solomon Islands,SC:Seychelles,SH:Saint Helena,SL:Sierra Leone,SM:San Marino,SO:Somalia,SR:Suriname,SS:South Sudan,ST:Sao Tome and Principe,SX:Sint Maarten,SY:Syria,SZ:Eswatini,TC:Turks and Caicos,TD:Chad,TG:Togo,TK:Tokelau,TL:Timor-Leste,TN:Tunisia,TO:Tonga,TT:Trinidad and Tobago,TV:Tuvalu,VA:Vatican,VC:Saint Vincent,VG:British Virgin Islands,VI:US Virgin Islands,VU:Vanuatu,WF:Wallis and Futuna,WS:Samoa,YT:Mayotte,XK:Kosovo,BA:Bosnia,DZ:Algeria,MM:Myanmar,KH:Cambodia").split(","):
+    _c, _n = _pair.split(":", 1)
+    NUM_COUNTRY_NAMES.setdefault(_c, _n)
+_NUM_CACHE: dict = {"t": 0.0, "data": {}}
+_NUM_TASKS: set = set()
+
+
+def country_flag(code: str) -> str:
+    code = (code or "").upper()
+    if len(code) == 2 and code.isalpha():
+        return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code)
+    return "🌐"
+
+
+def country_label(code: str) -> str:
+    return f"{country_flag(code)} {NUM_COUNTRY_NAMES.get(code.upper(), code.upper())}"
+
+
+def num_sell_price(cost: int) -> int:
+    markup = max(NUM_MARKUP_MIN, min(NUM_MARKUP_MAX, round(cost * NUM_MARKUP_PCT / 100)))
+    return int(cost + markup)
+
+
+async def num_api(method: str = "GET", **params):
+    session = await get_session()
+    params = {"key": NUM_API_KEY, **params}
+    if method == "POST":
+        async with session.post(NUM_API_URL, data=params) as resp:
+            text = await resp.text()
+    else:
+        async with session.get(NUM_API_URL, params=params) as resp:
+            text = await resp.text()
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"JSON emas: {text[:200]}")
+
+
+async def num_countries(force: bool = False) -> dict:
+    """{davlat: (provayder narxi, server)} — har bir davlat uchun eng arzon server tanlanadi. 5 daqiqa keshlanadi."""
+    now = time.time()
+    if not force and _NUM_CACHE["data"] and now - _NUM_CACHE["t"] < 300:
+        return _NUM_CACHE["data"]
+    results = await asyncio.gather(
+        *[num_api("GET", action="countries", server=sv) for sv in NUM_SERVERS], return_exceptions=True
+    )
+    best: dict = {}
+    for sv, res in zip(NUM_SERVERS, results):
+        if isinstance(res, Exception) or not isinstance(res, dict):
+            continue
+        for it in res.get("countries") or []:
+            try:
+                code, price = str(it["country"]).upper(), int(float(it["price"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if code not in best or price < best[code][0]:
+                best[code] = (price, sv)
+    if best:
+        _NUM_CACHE.update(t=now, data=best)
+    return _NUM_CACHE["data"]
+
+
+def numbers_keyboard(items: list, mode: str, page: int, pages: int):
+    rows = [[IB(text=f"{country_label(code)} {fmt(num_sell_price(price))} so‘m", callback_data=f"numc:{code}")]
+            for code, price in items]
+    if mode == "all" and pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(IB(text="◀️ Oldingi", callback_data=f"numl:all:{page - 1}"))
+        nav.append(IB(text=f"📊 {page + 1}/{pages}", callback_data="numnoop"))
+        if page < pages - 1:
+            nav.append(IB(text="Keyingi ▶️", callback_data=f"numl:all:{page + 1}"))
+        rows.append(nav)
+    rows.append([IB(text="🏆 TOP davlatlar", callback_data="numl:top:0"),
+                 IB(text="📉 Arzon davlatlar", callback_data="numl:cheap:0")])
+    if mode != "all":
+        rows.append([IB(text="📋 Barcha davlatlar", callback_data="numl:all:0")])
+    rows.append([IB(text="🛍 Sotib olgan raqamlarim", callback_data="numhist")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_numbers(msg, mode: str = "all", page: int = 0, edit: bool = False):
+    try:
+        data = await num_countries()
+    except Exception:
+        logging.exception("Raqam davlatlari olinmadi")
+        data = {}
+    if not data:
+        await msg.answer("⚠️ Davlatlar ro‘yxatini olib bo‘lmadi. Birozdan keyin urinib ko‘ring.")
+        return
+    if mode == "top":
+        items = [(c, data[c][0]) for c in NUM_TOP if c in data]
+        title, pages, page = "🏆 <b>TOP davlatlar ro‘yxati</b>", 1, 0
+    elif mode == "cheap":
+        items = sorted(((c, v[0]) for c, v in data.items()), key=lambda x: x[1])[:NUM_PAGE]
+        title, pages, page = "📉 <b>Arzon davlatlar ro‘yxati</b>", 1, 0
+    else:
+        mode = "all"
+        allitems = sorted(((c, v[0]) for c, v in data.items()), key=lambda x: NUM_COUNTRY_NAMES.get(x[0], x[0]))
+        pages = max(1, (len(allitems) + NUM_PAGE - 1) // NUM_PAGE)
+        page = max(0, min(page, pages - 1))
+        items = allitems[page * NUM_PAGE:(page + 1) * NUM_PAGE]
+        title = "📋 <b>Quyidagi davlatlardan birini tanlang</b>"
+    kb = numbers_keyboard(items, mode, page, pages)
+    if edit:
+        try:
+            await msg.edit_text(title, reply_markup=kb)
+            return
+        except TelegramBadRequest:
+            return  # o'zgarish yo'q (xuddi shu sahifa)
+    await msg.answer(title, reply_markup=kb)
+
+
+@dp.message(F.text == BTN_NUMBERS)
+async def numbers_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await show_numbers(message, "all", 0)
+
+
+@dp.callback_query(F.data.startswith("numl:"))
+async def num_list_cb(callback: types.CallbackQuery):
+    try:
+        _, mode, page = callback.data.split(":")
+        page = int(page)
+    except ValueError:
+        await callback.answer()
+        return
+    await callback.answer()
+    await show_numbers(callback.message, mode, page, edit=True)
+
+
+@dp.callback_query(F.data == "numnoop")
+async def num_noop(callback: types.CallbackQuery):
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("numc:"))
+async def num_country_chosen(callback: types.CallbackQuery, state: FSMContext):
+    code = callback.data.split(":", 1)[1].upper()
+    data = await num_countries()
+    if code not in data:
+        await callback.answer("Bu davlat hozir mavjud emas", show_alert=True)
+        return
+    cost, server = data[code]
+    price = num_sell_price(cost)
+    await state.clear()
+    await state.update_data(num_code=code, num_server=server, num_price=price, num_cost=cost)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Sotib olish", callback_data="numbuy")],
+        [IB(text="❌ Bekor qilish", callback_data="numcancel")],
+    ])
+    balance = get_balance(callback.from_user.id)
+    await callback.message.answer(
+        "📞 <b>Virtual raqam</b>\n━━━━━━━━━━━━━━━\n"
+        f"🌍 Davlat: <b>{country_label(code)}</b>\n"
+        f"💰 Narx: <b>{fmt(price)} so‘m</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= price else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n"
+        "ℹ️ Raqamga kelgan SMS kodni shu bot orqali olasiz.",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "numcancel")
+async def num_cancel(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Bekor qilindi.")
+    await callback.answer()
+
+
+def num_item_kb(num_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[[IB(text="📩 SMS kodni tekshirish", callback_data=f"numsms:{num_id}")]])
+
+
+async def _num_fetch_sms(row) -> dict:
+    params = {"action": "get_sms"}
+    if row["hash_code"]:
+        params["hash_code"] = row["hash_code"]
+    else:
+        params["order_id"] = row["provider_order_id"]
+    return await num_api("GET", **params)
+
+
+_NUM_FAIL_STATUS = {"canceled", "cancelled", "expired", "refunded", "failed", "timeout", "error"}
+
+
+def _num_refund(row) -> bool:
+    """Raqam bekor qilingan bo'lsa, pulni bir marta qaytaradi."""
+    with conn:
+        cur = conn.execute("UPDATE numbers SET status='refunded' WHERE id=? AND status='waiting'", (row["id"],))
+        if cur.rowcount != 1:
+            return False
+        conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (row["price"], row["user_id"]))
+    return True
+
+
+async def _poll_sms(chat_id: int, num_id: int):
+    """Raqam olingandan keyin ~4 daqiqa kod kelishini kutadi va kelishi bilan foydalanuvchiga yuboradi."""
+    try:
+        for _ in range(40):
+            await asyncio.sleep(6)
+            row = conn.execute("SELECT * FROM numbers WHERE id=?", (num_id,)).fetchone()
+            if not row or row["status"] != "waiting":
+                return
+            res = await _num_fetch_sms(row)
+            if isinstance(res, dict) and str(res.get("status", "")).lower() in _NUM_FAIL_STATUS:
+                if _num_refund(row):
+                    await bot.send_message(chat_id, "⚠️ Raqam bekor qilindi. Pul balansingizga qaytarildi.")
+                return
+            if isinstance(res, dict) and res.get("status") == "done" and res.get("code"):
+                code = str(res["code"])
+                with conn:
+                    conn.execute("UPDATE numbers SET status='done', code=? WHERE id=?", (code, num_id))
+                pw = f"\n🔑 Parol: <code>{html.escape(str(res['password']))}</code>" if res.get("password") else ""
+                await bot.send_message(
+                    chat_id,
+                    f"✅ <b>SMS kod keldi!</b>\n📞 <code>{html.escape(row['number'] or '')}</code>\n"
+                    f"🔐 Kod: <code>{html.escape(code)}</code>{pw}",
+                )
+                return
+    except Exception:
+        logging.exception("SMS kutish jarayonida xatolik")
+
+
+@dp.callback_query(F.data == "numbuy")
+async def num_buy(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    data = await state.get_data()
+    code, server, price, cost = data.get("num_code"), data.get("num_server"), data.get("num_price"), data.get("num_cost")
+    if not code or not isinstance(price, int) or not isinstance(server, int):
+        await callback.answer("Ma’lumot eskirgan. Qaytadan tanlang.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()  # ikki marta bosishdan himoya
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+
+    def refund():
+        with conn:
+            conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, user.id))
+
+    await callback.answer("Raqam olinmoqda...")
+    try:
+        res = await num_api("POST", action="request_number", server=server, country=code,
+                            request_id=f"u{user.id}_{int(time.time())}", client_id=str(user.id))
+    except Exception:
+        logging.exception("Raqam sotib olishda xatolik (provayder)")
+        refund()
+        await callback.message.answer("⚠️ Provayder bilan bog‘lanib bo‘lmadi. Pul balansingizga qaytarildi.")
+        return
+    if not (isinstance(res, dict) and res.get("ok") and res.get("number")):
+        refund()
+        reason = ""
+        if isinstance(res, dict):
+            reason = str(res.get("error") or res.get("message") or "")[:150]
+        logging.warning("Raqam olinmadi: %s", str(res)[:300])
+        await callback.message.answer(
+            "⚠️ Raqam olinmadi" + (f": {html.escape(reason)}" if reason else "") + ".\nPul balansingizga qaytarildi."
+        )
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO numbers(user_id,provider_order_id,hash_code,country,server,number,price,cost,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (user.id, str(res.get("order_id") or ""), str(res.get("hash_code") or ""), code, server,
+             str(res.get("number")), price, cost, "waiting", datetime.now().isoformat(timespec="seconds")),
+        )
+        num_id = cur.lastrowid
+    await callback.message.answer(
+        "✅ <b>Raqam tayyor!</b>\n━━━━━━━━━━━━━━━\n"
+        f"🌍 {country_label(code)}\n"
+        f"📞 Raqam: <code>{html.escape(str(res.get('number')))}</code>\n"
+        f"💰 To‘landi: {fmt(price)} so‘m\n"
+        "━━━━━━━━━━━━━━━\n"
+        "Raqamni kerakli ilovaga kiriting. SMS kod kelishi bilan yuboraman (yoki tugma orqali tekshiring) 👇",
+        reply_markup=num_item_kb(num_id),
+    )
+    task = asyncio.create_task(_poll_sms(callback.message.chat.id, num_id))
+    _NUM_TASKS.add(task)
+    task.add_done_callback(_NUM_TASKS.discard)
+
+
+@dp.callback_query(F.data.startswith("numsms:"))
+async def num_sms_cb(callback: types.CallbackQuery):
+    try:
+        num_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    row = conn.execute("SELECT * FROM numbers WHERE id=?", (num_id,)).fetchone()
+    if not row or row["user_id"] != callback.from_user.id:
+        await callback.answer("Topilmadi", show_alert=True)
+        return
+    await callback.answer()
+    if row["status"] == "done" and row["code"]:
+        await callback.message.answer(f"✅ SMS kod: <code>{html.escape(row['code'])}</code>")
+        return
+    if row["status"] == "refunded":
+        await callback.message.answer("↩️ Bu raqam uchun pul qaytarilgan.")
+        return
+    try:
+        res = await _num_fetch_sms(row)
+    except Exception:
+        logging.exception("SMS tekshirishda xatolik")
+        await callback.message.answer("⚠️ Tekshirib bo‘lmadi. Birozdan keyin urinib ko‘ring.")
+        return
+    if isinstance(res, dict) and str(res.get("status", "")).lower() in _NUM_FAIL_STATUS:
+        if _num_refund(row):
+            await callback.message.answer("⚠️ Raqam bekor qilindi. Pul balansingizga qaytarildi.")
+        return
+    if isinstance(res, dict) and res.get("status") == "done" and res.get("code"):
+        code = str(res["code"])
+        with conn:
+            conn.execute("UPDATE numbers SET status='done', code=? WHERE id=?", (code, num_id))
+        pw = f"\n🔑 Parol: <code>{html.escape(str(res['password']))}</code>" if res.get("password") else ""
+        await callback.message.answer(f"✅ <b>SMS kod:</b> <code>{html.escape(code)}</code>{pw}")
+    elif isinstance(res, dict) and res.get("status") == "processing":
+        await callback.message.answer("⏳ SMS hali kelmadi. Birozdan keyin qayta tekshiring.", reply_markup=num_item_kb(num_id))
+    else:
+        await callback.message.answer(f"ℹ️ Holat: {html.escape(str(res)[:200])}", reply_markup=num_item_kb(num_id))
+
+
+@dp.callback_query(F.data == "numhist")
+async def num_history(callback: types.CallbackQuery):
+    rows = conn.execute(
+        "SELECT id,country,number,status FROM numbers WHERE user_id=? ORDER BY id DESC LIMIT 10", (callback.from_user.id,)
+    ).fetchall()
+    await callback.answer()
+    if not rows:
+        await callback.message.answer("🛍 Siz hali raqam sotib olmagansiz.")
+        return
+    icons = {"waiting": "⏳", "done": "✅", "refunded": "↩️"}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text=f"{icons.get(r['status'], '•')} {country_flag(r['country'])} {r['number']}", callback_data=f"mynum:{r['id']}")]
+        for r in rows
+    ])
+    await callback.message.answer("🛍 <b>Sotib olgan raqamlarim</b>", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("mynum:"))
+async def num_my_item(callback: types.CallbackQuery):
+    try:
+        num_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    row = conn.execute("SELECT * FROM numbers WHERE id=?", (num_id,)).fetchone()
+    if not row or row["user_id"] != callback.from_user.id:
+        await callback.answer("Topilmadi", show_alert=True)
+        return
+    await callback.answer()
+    code = f"\n🔐 Kod: <code>{html.escape(row['code'])}</code>" if row["code"] else ""
+    await callback.message.answer(
+        f"📞 <code>{html.escape(row['number'] or '')}</code>\n🌍 {country_label(row['country'])}\n"
+        f"💰 {fmt(row['price'])} so‘m • {row['status']}{code}",
+        reply_markup=num_item_kb(num_id) if row["status"] == "waiting" else None,
+    )
+
+
+@dp.message(Command("numbalance"), F.from_user.id == ADMIN_ID)
+async def admin_num_balance(message: types.Message):
+    """Admin: raqam provayderidagi balans."""
+    try:
+        res = await num_api("GET", action="me")
+    except Exception as e:
+        await message.answer(f"⚠️ So‘rov bajarilmadi: {html.escape(str(e)[:200])}")
+        return
+    await message.answer(f"📞 Provayder: <code>{html.escape(str(res)[:300])}</code>")
+
+
+@dp.message(Command("numrefund"), F.from_user.id == ADMIN_ID)
+async def admin_num_refund(message: types.Message, command: CommandObject):
+    """Admin: SMS kelmagan raqam uchun pulni qaytarish. /numrefund 12"""
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        await message.answer("Foydalanish: <code>/numrefund 12</code> (raqam buyurtmasining №)")
+        return
+    done, row = False, None
+    with conn:
+        row = conn.execute("SELECT * FROM numbers WHERE id=?", (int(arg),)).fetchone()
+        if row and row["status"] != "refunded":
+            conn.execute("UPDATE numbers SET status='refunded' WHERE id=?", (row["id"],))
+            conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (row["price"], row["user_id"]))
+            done = True
+    if not done:
+        await message.answer("Topilmadi yoki allaqachon qaytarilgan.")
+        return
+    await message.answer(f"✅ № {row['id']}: {fmt(row['price'])} so‘m {row['user_id']} ga qaytarildi.")
+    try:
+        await bot.send_message(row["user_id"], f"↩️ Raqam buyurtmangiz uchun {fmt(row['price'])} so‘m balansingizga qaytarildi.")
+    except Exception:
+        pass
+
+
+# ===================== O'YIN DONATI (PUBG Mobile, Mobile Legends) =====================
+def _donat_game_title(game: str) -> str:
+    if game in DONAT_GAME_NAMES:
+        return DONAT_GAME_NAMES[game]
+    name = next((it.get("display_name") for it in _DONAT_CACHE["data"] if it.get("game") == game and it.get("display_name")), None)
+    return f"🎮 {name or game}"
+
+
+@dp.message(F.text == BTN_DONAT)
+async def donat_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    items = await donat_catalog()
+    if not items:
+        extra = f"\n\n<b>Admin uchun sabab:</b>\n<code>{html.escape(str(_DONAT_CACHE.get('err', ''))[:400])}</code>" if message.from_user.id == ADMIN_ID else ""
+        await message.answer("⚠️ Donat ro‘yxatini hozir olib bo‘lmadi. Birozdan keyin urinib ko‘ring." + extra)
+        return
+    games = []
+    for it in items:
+        if it["game"] not in games:
+            games.append(it["game"])
+    rows = [[IB(text=_donat_game_title(g), callback_data=f"dn_g:{g}")] for g in games]
+    await message.answer(
+        "🎮 <b>O‘yin donati</b>\n━━━━━━━━━━━━━━━\nQaysi o‘yin uchun to‘ldiramiz? 👇\n"
+        "⚡ UC / almaz o‘yin ID ingizga to‘g‘ridan-to‘g‘ri tushadi.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+async def _donat_list(target, game: str, page: int, edit: bool):
+    items = [it for it in await donat_catalog() if it["game"] == game]
+    if not items:
+        await target.answer("⚠️ Bu o‘yin uchun mahsulot topilmadi.")
+        return
+    items.sort(key=lambda x: (str(x.get("category", "")), x["price_uzs"]))
+    pages = max(1, (len(items) + DONAT_PAGE - 1) // DONAT_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = items[page * DONAT_PAGE:(page + 1) * DONAT_PAGE]
+    rows = [[IB(text=f"{it['name']} — {fmt(donat_sell_price(int(it['price_uzs'])))} so‘m", callback_data=f"dn_p:{it['product_sid']}")]
+            for it in chunk]
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(IB(text="◀", callback_data=f"dn_pg:{game}:{page - 1}"))
+        nav.append(IB(text=f"📊 {page + 1}/{pages}", callback_data="dn_noop"))
+        if page < pages - 1:
+            nav.append(IB(text="▶", callback_data=f"dn_pg:{game}:{page + 1}"))
+        rows.append(nav)
+    text = f"{_donat_game_title(game)}\n━━━━━━━━━━━━━━━\nMahsulotni tanlang 👇"
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("dn_g:"))
+async def donat_game_chosen(callback: types.CallbackQuery):
+    await _donat_list(callback.message, callback.data.split(":", 1)[1], 0, edit=False)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_pg:"))
+async def donat_page_cb(callback: types.CallbackQuery):
+    try:
+        _, game, page = callback.data.split(":")
+        page = int(page)
+    except ValueError:
+        await callback.answer()
+        return
+    await _donat_list(callback.message, game, page, edit=True)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "dn_noop")
+async def donat_noop(callback: types.CallbackQuery):
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_p:"))
+async def donat_product_chosen(callback: types.CallbackQuery, state: FSMContext):
+    sid = callback.data.split(":", 1)[1]
+    prod = next((it for it in await donat_catalog() if it["product_sid"] == sid), None)
+    if not prod:
+        await callback.answer("Mahsulot topilmadi", show_alert=True)
+        return
+    cost = int(prod["price_uzs"])
+    price = donat_sell_price(cost)
+    await state.clear()
+    await state.update_data(dn_sid=sid, dn_name=prod["name"], dn_game=prod["game"], dn_price=price, dn_need=bool(prod.get("need_server")))
+    await state.set_state(BotStates.donat_pid)
+    extra = "\nKeyin Zone ID so‘raladi." if prod.get("need_server") else ""
+    await callback.message.answer(
+        f"{_donat_game_title(prod['game'])}\n📦 <b>{html.escape(prod['name'])}</b> — <b>{fmt(price)} so‘m</b>\n\n"
+        f"🆔 O‘yindagi <b>Player ID</b> ingizni yozing (faqat raqam).{extra}"
+    )
+    await callback.answer()
+
+
+async def _donat_confirm_screen(message: types.Message, state: FSMContext):
+    d = await state.get_data()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_dn")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_dn")],
+    ])
+    balance = get_balance(message.from_user.id)
+    zone = f"\n🌐 Zone ID: <code>{html.escape(d['dn_zone'])}</code>" if d.get("dn_zone") else ""
+    await message.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n━━━━━━━━━━━━━━━\n"
+        f"{_donat_game_title(d['dn_game'])}\n📦 {html.escape(d['dn_name'])}\n"
+        f"🆔 Player ID: <code>{html.escape(d['dn_pid'])}</code>{zone}\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{fmt(d['dn_price'])} so‘m</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= d['dn_price'] else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n⚠️ ID ni diqqat bilan tekshiring: noto‘g‘ri ID ga tushib qolsa, qaytarib bo‘lmaydi.",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "cancel_dn")
+async def cancel_dn(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Buyurtma bekor qilindi.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_dn")
+async def confirm_dn(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    d = await state.get_data()
+    sid, name, game, pid, price = d.get("dn_sid"), d.get("dn_name"), d.get("dn_game"), d.get("dn_pid"), d.get("dn_price")
+    zone = d.get("dn_zone") or ""
+    if not sid or not pid or not isinstance(price, int):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, f"donat_{sid}", f"{_donat_game_title(game)} — {name}", 1, f"{pid}:{zone}", price, "processing",
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    kind, info = await api_purchase("donat", f"vx-dn-{order_id}", user.id, product_sid=sid, player_id=pid, server_id=zone)
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="🎮", title="Donat buyurtma",
+        detail=(f"🎮 <b>O‘yin:</b> {_donat_game_title(game)}\n📦 <b>Mahsulot:</b> {html.escape(name)}\n"
+                f"🆔 <b>Player ID:</b> <code>{html.escape(pid)}</code>" + (f" • Zone: <code>{html.escape(zone)}</code>" if zone else "") + "\n"),
+        sync=False, done_text=f"{name} buyurtmasi qabul qilindi!",
+    )
+
+
+# ----- donat buyurtmalari holatini kuzatish -----
+async def _donat_apply_status(r, info: dict):
+    st = str(info.get("status", "")).lower()
+    oid, uid = r["id"], r["user_id"]
+    if st in ("completed", "success"):
+        with conn:
+            cur = conn.execute("UPDATE orders SET status='done' WHERE id=? AND status='processing'", (oid,))
+        if cur.rowcount == 1:
+            await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi!</b>\n{html.escape(r['service_name'])}\nO‘yinni tekshiring 🎮")
+    elif st in ("failed", "refunded"):
+        with conn:
+            cur = conn.execute("UPDATE orders SET status='failed' WHERE id=? AND status='processing'", (oid,))
+            if cur.rowcount == 1:
+                conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (r["price"], uid))
+        if cur.rowcount == 1:
+            await bot.send_message(uid, f"⚠️ Buyurtma #{oid} bajarilmadi. <b>{fmt(r['price'])} so‘m</b> balansingizga qaytarildi.")
+
+
+async def donat_status_worker():
+    await asyncio.sleep(40)
+    while True:
+        try:
+            rows = conn.execute(
+                "SELECT id,user_id,price,service_name,provider_order_id FROM orders "
+                "WHERE service_key LIKE 'donat_%' AND status='processing' AND provider_order_id != '' ORDER BY id LIMIT 12"
+            ).fetchall()
+            for r in rows:
+                try:
+                    res = await donat_api("order_status", order_id=r["provider_order_id"])
+                    if res.get("ok") and isinstance(res.get("result"), dict):
+                        await _donat_apply_status(r, res["result"])
+                except Exception:
+                    logging.warning("Donat holati olinmadi (buyurtma %s)", r["id"], exc_info=True)
+                await asyncio.sleep(2.5)
+        except Exception:
+            logging.exception("Donat holat kuzatuvchisi xatosi")
+        await asyncio.sleep(45)
+
+
+@dp.message(Command("donatinfo"), F.from_user.id == ADMIN_ID)
+async def admin_donat_info(message: types.Message):
+    items = await donat_catalog(force=True)
+    if not items:
+        await message.answer(f"⚠️ Katalog olinmadi.\n<code>{html.escape(str(_DONAT_CACHE.get('err', ''))[:500])}</code>")
+        return
+    counts: dict = {}
+    for it in items:
+        counts[it["game"]] = counts.get(it["game"], 0) + 1
+    lines = "\n".join(f"• {_donat_game_title(g)}: {n} ta mahsulot" for g, n in counts.items())
+    await message.answer(
+        f"🎮 <b>Donat katalogi</b> (jami {len(items)})\n{lines}\n\n"
+        f"Ustama: {DONAT_MARKUP_PCT}% (kamida {fmt(DONAT_MARKUP_MIN)} so‘m)\n"
+        "Provayder balansini har buyurtmadan keyin admin xabarida ko‘rasiz."
+    )
+
+
+@dp.callback_query(F.data == "sub_check")
+async def sub_check(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    with conn:
+        for sub in subs_all():
+            if not sub["verify"]:  # tekshirib bo'lmaydigan (Instagram va h.k.): foydalanuvchi tasdiqlaydi
+                conn.execute("INSERT OR IGNORE INTO sub_ok(user_id,sub_id) VALUES(?,?)", (uid, sub["id"]))
+    for k in [k for k in _MEMBER_CACHE if k[1] == uid]:
+        _MEMBER_CACHE.pop(k, None)
+    missing = await subs_missing(uid)
+    if missing:
+        await callback.answer("Hali obuna bo‘lmagansiz: " + ", ".join(s["title"] for s in missing)[:150], show_alert=True)
+        return
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.message.answer("✅ <b>Rahmat!</b> Endi botdan foydalanishingiz mumkin.", reply_markup=main_menu(uid))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_subs")
+async def admin_subs_menu(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.clear()
+    subs = subs_all()
+    lines = ["📢 <b>Majburiy obuna</b>\n━━━━━━━━━━━━━━━"]
+    if not subs:
+        lines.append("Hozircha obuna qo‘shilmagan — bot hammaga ochiq.")
+    for sb in subs:
+        how = "✅ avtomatik tekshiriladi" if sb["verify"] else "☑️ foydalanuvchi o‘zi tasdiqlaydi"
+        lines.append(f"{'📢' if sb['kind'] == 'tg' else '🔗'} <b>{html.escape(sb['title'])}</b> — {how}")
+    rows = [[IB(text=f"🗑 {sb['title']}", callback_data=f"sub_del:{sb['id']}")] for sb in subs]
+    rows.append([IB(text="➕ Obuna qo‘shish", callback_data="sub_add")])
+    await callback.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "sub_add")
+async def sub_add_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(BotStates.sub_link)
+    await callback.message.answer(
+        "📢 <b>Obuna havolasini yuboring</b>\n\n"
+        "• Telegram kanal: <code>https://t.me/kanal</code> yoki <code>@kanal</code>\n"
+        "• Instagram akkaunt yoki boshqa sahifa: to‘liq havola\n\n"
+        "⚠️ Telegram kanalda obunani tekshirish uchun botni o‘sha kanalga <b>admin</b> qiling."
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("sub_del:"))
+async def sub_del(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    try:
+        sid = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    with conn:
+        conn.execute("DELETE FROM subs WHERE id=?", (sid,))
+        conn.execute("DELETE FROM sub_ok WHERE sub_id=?", (sid,))
+    await callback.message.edit_text("🗑 Obuna o‘chirildi.")
+    await callback.answer()
+
+
+@dp.message(F.text == BTN_ADMIN)
+async def admin_panel_message(message: types.Message, state: FSMContext):
+    await state.clear()
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("Ruxsat yo‘q.")
+        return
+    await message.answer("⚙️ <b>Admin panel</b>", reply_markup=admin_keyboard())
+
+
+# ===================== TRANSLATION =====================
+@dp.callback_query(F.data.startswith("tr:"))
+async def translate_lang_chosen(callback: types.CallbackQuery, state: FSMContext):
+    code = callback.data.split(":", 1)[1]
+    if code not in LANGS:
+        await callback.answer("Til topilmadi", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(BotStates.translate)
+    await state.update_data(lang=code)
+    await callback.message.edit_text(
+        f"✅ Tanlangan til: <b>{LANGS[code][0]}</b>\n\n"
+        "Endi tarjima qilinadigan matnni yuboring ✍️",
+        reply_markup=change_lang_kb(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "tr_change")
+async def translate_change(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("🌐 Qaysi tilga tarjima qilamiz? 👇", reply_markup=lang_keyboard())
+    await callback.answer()
+
+
+# ===================== SMART ASSISTANT =====================
+@dp.callback_query(F.data.startswith("as:"))
+async def assistant_mode_chosen(callback: types.CallbackQuery, state: FSMContext):
+    mode = callback.data.split(":", 1)[1]
+    if mode not in ASSIST_MODES:
+        await callback.answer("Rejim topilmadi", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(BotStates.assistant)
+    await state.update_data(mode=mode)
+    title, hint, _ = ASSIST_MODES[mode]
+    await callback.message.edit_text(
+        f"{html.escape(title)}\n\n{html.escape(hint)}",
+        reply_markup=change_mode_kb(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "as_change")
+async def assistant_change(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("⚡️ Rejimni tanlang 👇", reply_markup=assist_keyboard())
+    await callback.answer()
+
+
+# ===================== AI CHAT =====================
+@dp.callback_query(F.data == "ai_clear")
+async def ai_clear(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(BotStates.ai_chat)
+    await state.update_data(history=[])
+    await callback.answer("Suhbat tozalandi ✅")
+
+
+# ===================== SMM =====================
+@dp.message(F.text == BTN_IG)
+async def instagram_smm(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("📸 <b>Instagram xizmatlari:</b>", reply_markup=service_keyboard("Instagram"))
+
+
+@dp.message(F.text == BTN_TG)
+async def telegram_smm(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("✈️ <b>Telegram xizmatlari:</b>", reply_markup=service_keyboard("Telegram"))
+
+
+@dp.message(F.text == BTN_YT)
+async def youtube_smm(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🔴 <b>YouTube xizmatlari:</b>", reply_markup=service_keyboard("YouTube"))
+
+
+@dp.message(F.text == BTN_FREE)
+async def free_smm(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "🎁 <b>Bepul sinov</b>\n━━━━━━━━━━━━━━━\n"
+        f"Xizmatni sinab ko‘ring: kuniga <b>{FREE_TRIAL_PER_DAY} ta</b> bepul buyurtma!\n"
+        "⚠️ Miqdor kichik. Havolangiz (kanal/post/profil) <b>ochiq</b> bo‘lsin.",
+        reply_markup=service_keyboard("Bepul"),
+    )
+
+
+@dp.message(F.text == BTN_TT)
+async def tiktok_smm(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🎵 <b>TikTok xizmatlari:</b>", reply_markup=service_keyboard("TikTok"))
+
+
+SMM_QUICK_AMOUNTS = (100, 250, 500, 1000, 2500, 5000, 10000, 25000)
+SMM_LINK_EXAMPLE = {
+    "Instagram": "https://www.instagram.com/username/",
+    "Telegram": "https://t.me/kanal_nomi/123",
+    "YouTube": "https://www.youtube.com/@kanal",
+    "TikTok": "https://www.tiktok.com/@username/video/123",
+}
+SMM_EX = {
+    "tg_profile": "https://t.me/kanal_nomi", "tg_post": "https://t.me/kanal_nomi/123", "tg_bot": "https://t.me/bot_nomi",
+    "ig_profile": "https://www.instagram.com/username/", "ig_post": "https://www.instagram.com/p/ABC123xyz/",
+    "yt_video": "https://www.youtube.com/watch?v=XXXXXXXXXXX", "yt_channel": "https://www.youtube.com/@kanal",
+    "tt_profile": "https://www.tiktok.com/@username", "tt_video": "https://www.tiktok.com/@username/video/1234567890",
+}
+SMM_NET_DOMAINS = {
+    "Telegram": ("t.me", "telegram.me"), "Instagram": ("instagram.com",),
+    "YouTube": ("youtube.com", "youtu.be"), "TikTok": ("tiktok.com",),
+}
+SMM_AUTO = os.getenv("SMM_AUTO", "1") == "1"   # 1 = buyurtmalar provayderga avtomatik yuboriladi
+
+
+SMM_MIN_PER_1000 = int(os.getenv("SMM_MIN_PER_1000", "3800"))   # 1000 ta uchun eng kam narx
+SMM_MIN_ORDER = int(os.getenv("SMM_MIN_ORDER", "300"))           # buyurtma uchun eng kam summa
+
+
+def smm_floor() -> int:
+    v = get_setting("smm_floor")
+    return int(v) if v and v.isdigit() else SMM_MIN_PER_1000
+
+
+def smm_per_1000(service: dict) -> int:
+    """1000 ta uchun sotuv narxi. Admin qo'lda qo'ygan narx (/setsmm) bo'lsa — o'sha; aks holda
+    provayder narxi x koeffitsient (toifaga qarab), lekin eng kam narxdan (smm_floor) past emas."""
+    if service.get("free"):
+        return 0
+    ov = get_setting(f"smm_price_{service.get('key', '')}")
+    if ov and ov.isdigit():
+        return int(ov)
+    if service.get("price"):  # kodda SMM_SERVICES ichida "price": 6500 deb yozilgan bo'lsa
+        return int(service["price"])
+    rate = service["rate"]
+    if rate < 2000:
+        f = 3.0
+    elif rate < 5000:
+        f = 2.0
+    elif rate < 20000:
+        f = 1.6
+    elif rate < 50000:
+        f = 1.4
+    else:
+        f = 1.3
+    return int(math.ceil(max(smm_floor(), rate * f) / 100.0)) * 100
+
+
+def smm_price(service: dict, amount: int) -> int:
+    if service.get("free"):
+        return 0
+    total = smm_per_1000(service) * amount / 1000
+    return max(SMM_MIN_ORDER, int(math.ceil(total / 100.0)) * 100)
+
+
+def smm_price_text(service: dict, amount: int) -> str:
+    p = smm_price(service, amount)
+    return "BEPUL 🎁" if p == 0 else f"{fmt(p)} so‘m"
+
+
+def smm_price_line(service: dict) -> str:
+    if service.get("free"):
+        return "<b>BEPUL 🎁</b>"
+    q0 = smm_q0(service)
+    return f"<b>{fmt(smm_price(service, q0))} so‘m</b> / {fmt(q0)} ta"
+
+
+def free_trials_today(user_id: int) -> int:
+    today = datetime.now().strftime("%Y-%m-%d")
+    return conn.execute(
+        "SELECT COUNT(*) AS n FROM orders WHERE user_id=? AND price=0 AND substr(created_at,1,10)=?", (user_id, today)
+    ).fetchone()["n"]
+
+
+def smm_q0(service: dict) -> int:
+    return max(1000, service["min"])
+
+
+def smm_amount_keyboard(service: dict):
+    if service.get("free"):
+        amounts = sorted({service["min"], service["max"]})
+    else:
+        amounts = sorted({service["min"], *[a for a in SMM_QUICK_AMOUNTS if service["min"] < a <= service["max"]]})[:6]
+    btns = [IB(text=f"{fmt(a)} ta • {smm_price_text(service, a)}", callback_data=f"smmq:{a}") for a in amounts]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([IB(text="❌ Bekor qilish", callback_data="cancel_smm")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def smm_link_prompt(service: dict, amount: int, price: int) -> str:
+    example = SMM_EX.get(service.get("ex"), SMM_LINK_EXAMPLE.get(service["network"], "https://..."))
+    return (
+        "✅ <b>Miqdor tanlandi</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"📊 Miqdor: <b>{fmt(amount)} ta</b>\n"
+        f"💰 Jami: <b>{'BEPUL 🎁' if price == 0 else fmt(price) + ' so‘m'}</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        "🔗 Endi havolani yuboring\n"
+        f"📎 Masalan: <code>{example}</code>"
+    )
+
+
+@dp.callback_query(F.data.startswith("smmq:"))
+async def smm_quick_amount(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    service = SMM_SERVICES.get(data.get("smm_key"))
+    if not service:
+        await callback.answer("Buyurtma eskirgan. Xizmatni qaytadan tanlang.", show_alert=True)
+        return
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    if amount < service["min"] or amount > service["max"]:
+        await callback.answer("Miqdor noto‘g‘ri", show_alert=True)
+        return
+    price = smm_price(service, amount)
+    await state.update_data(amount=amount, total_price=price)
+    await state.set_state(BotStates.smm_link)
+    await callback.message.answer(smm_link_prompt(service, amount, price))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("smm:"))
+async def smm_service_chosen(callback: types.CallbackQuery, state: FSMContext):
+    key = callback.data.split(":", 1)[1]
+    service = SMM_SERVICES.get(key)
+    if not service:
+        await callback.answer("Xizmat topilmadi", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(smm_key=key, amount=None, link=None)
+    await state.set_state(BotStates.smm_amount)
+    await callback.message.answer(
+        f"🎯 <b>{html.escape(service['name'])}</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"💰 Narx: {smm_price_line(service)}\n"
+        f"📉 Minimal: <b>{fmt(service['min'])} ta</b> • 📈 Maksimal: <b>{fmt(service['max'])} ta</b>\n"
+        "⚡️ Tez boshlanadi • 24/7\n"
+        "━━━━━━━━━━━━━━━\n"
+        "👇 Miqdorni tanlang yoki o‘zingiz yozing",
+        reply_markup=smm_amount_keyboard(service),
+    )
+    await callback.answer()
+
+
+@dp.message(BotStates.smm_amount)
+async def process_smm_amount(message: types.Message, state: FSMContext):
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("⚠️ Miqdorni faqat butun son bilan kiriting.")
+        return
+    amount = int(message.text.strip())
+    data = await state.get_data()
+    service = SMM_SERVICES.get(data.get("smm_key"))
+    if not service:
+        await state.clear()
+        await message.answer("Xizmat holati topilmadi. Qaytadan boshlang.", reply_markup=main_menu(message.from_user.id))
+        return
+    if amount < service["min"] or amount > service["max"]:
+        await message.answer(f"⚠️ Miqdor {fmt(service['min'])} dan {fmt(service['max'])} gacha bo‘lishi kerak.")
+        return
+    price = smm_price(service, amount)
+    await state.update_data(amount=amount, total_price=price)
+    await state.set_state(BotStates.smm_link)
+    await message.answer(smm_link_prompt(service, amount, price))
+
+
+@dp.message(BotStates.smm_link)
+async def process_smm_link(message: types.Message, state: FSMContext):
+    link = (message.text or "").strip()
+    parsed = urlparse(link)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or "." not in parsed.netloc:
+        await message.answer("⚠️ To‘liq havola yuboring. Masalan: https://www.instagram.com/username/")
+        return
+    data = await state.get_data()
+    service = SMM_SERVICES.get(data.get("smm_key"))
+    if not service or data.get("total_price") is None:
+        await state.clear()
+        await message.answer("Buyurtma ma’lumotlari eskirgan. Qaytadan boshlang.", reply_markup=main_menu(message.from_user.id))
+        return
+    doms = SMM_NET_DOMAINS.get(service.get("link_net", service["network"]), ())
+    host = parsed.netloc.lower().split(":")[0]
+    if doms and not any(host == d or host.endswith("." + d) for d in doms):
+        ex = SMM_EX.get(service.get("ex"), "")
+        await message.answer(f"⚠️ Bu xizmat uchun {service.get('link_net', service['network'])} havolasi kerak." + (f"\nMasalan: {ex}" if ex else ""))
+        return
+    await state.update_data(link=link)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_smm")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_smm")],
+    ])
+    balance = get_balance(message.from_user.id)
+    enough = balance >= data["total_price"]
+    await message.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"📌 Xizmat: {html.escape(service['name'])}\n"
+        f"📊 Miqdor: <b>{fmt(data['amount'])} ta</b>\n"
+        f"🔗 Havola: {html.escape(link)}\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{'BEPUL 🎁' if data['total_price'] == 0 else fmt(data['total_price']) + ' so‘m'}</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if enough else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n"
+        "👇 Hammasi to‘g‘rimi?",
+        reply_markup=kb, disable_web_page_preview=True,
+    )
+
+
+@dp.callback_query(F.data == "cancel_smm")
+async def cancel_smm(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("❌ Buyurtma bekor qilindi.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_smm")
+async def confirm_smm(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    data = await state.get_data()
+    key = data.get("smm_key")
+    service = SMM_SERVICES.get(key)
+    amount, link, price = data.get("amount"), data.get("link"), data.get("total_price")
+    if not service or not amount or not link or not isinstance(price, int):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    # Qayta bosib yuborishdan (ikki marta pul yechilishidan) himoya: holatni darhol tozalaymiz
+    await state.clear()
+
+    if service.get("free"):
+        if user.id != ADMIN_ID and free_trials_today(user.id) >= FREE_TRIAL_PER_DAY:
+            await callback.message.answer("🎁 Bugungi bepul sinovingiz ishlatildi. Ertaga yana urinib ko‘ring yoki pullik xizmatdan foydalaning 😉")
+            await callback.answer()
+            return
+    elif not deduct_balance_if_sufficient(user.id, price):
+        balance = get_balance(user.id)
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(balance)} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+
+    auto = bool(SMM_AUTO and service.get("sid") and SMM_API_URL and SMM_API_KEY)
+    order_id = None
+    provider_id = None
+    try:
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (user.id, key, service["name"], amount, link, price, "pending", datetime.now().isoformat(timespec="seconds")),
+            )
+            order_id = cur.lastrowid
+        if auto:
+            res = await smm_api("add", service=str(service["sid"]), link=link, quantity=str(amount))
+            if not (isinstance(res, dict) and res.get("order")):
+                raise RuntimeError(f"Provayder buyurtmani qabul qilmadi: {str(res)[:200]}")
+            provider_id = str(res["order"])
+            with conn:
+                conn.execute("UPDATE orders SET provider_order_id=?, status='processing' WHERE id=?", (provider_id, order_id))
+    except Exception as e:
+        logging.exception("SMM buyurtmani yuborishda xatolik")
+        with conn:
+            conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, user.id))
+            if order_id is not None:
+                conn.execute("DELETE FROM orders WHERE id=?", (order_id,))
+        if auto:
+            await notify_channel("", f"⚠️ <b>SMM provayder xatosi</b>\nXizmat: {html.escape(service['name'])} (№ {service['sid']})\n<code>{html.escape(str(e)[:300])}</code>\n"
+                                     "Provayder balansini tekshiring: /smmbalance")
+        await callback.message.edit_text("⚠️ Buyurtma hozir bajarilmadi. Pul balansingizga qaytarildi. Birozdan keyin urinib ko‘ring.")
+        await callback.answer()
+        return
+
+    uname = f"@{html.escape(user.username)}" if user.username else "ko‘rsatilmagan"
+    line = "━━━━━━━━━━━━━━━\n"
+    channel_text = (
+        f"🧾 <b>BUYURTMA № {order_id}</b>\n"
+        + line +
+        f"👤 <b>Buyurtmachi:</b> {html.escape(user.full_name or '—')}\n"
+        f"🔗 <b>Username:</b> {uname}\n"
+        f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
+        f"📅 <b>Sana:</b> {now_uz()}\n"
+        + line +
+        f"📌 <b>Xizmat:</b> {html.escape(service['name'])}\n"
+        f"📊 <b>Miqdor:</b> {fmt(amount)} ta\n"
+        f"🔗 <b>Havola:</b> {html.escape(link)}\n"
+        f"💰 <b>Summa:</b> {fmt(price)} so‘m\n"
+        + line +
+        (f"📌 <b>Holat:</b> ⚙️ Avtomatik bajarilmoqda (provayder № {provider_id})" if auto else "📌 <b>Holat:</b> ⏳ Bajarilishi kutilmoqda")
+    )
+    sent = await notify_channel(ORDER_CHANNEL, channel_text, disable_web_page_preview=True)
+    if not sent and not auto:
+        # qo'lda bajariladigan buyurtma adminga yetib bormadi — pulni qaytaramiz
+        with conn:
+            conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, user.id))
+            conn.execute("DELETE FROM orders WHERE id=?", (order_id,))
+        await callback.message.edit_text("⚠️ Buyurtma yuborilmadi. Pul balansingizga qaytarildi. Keyinroq urinib ko‘ring.")
+        await callback.answer()
+        return
+
+    await callback.message.edit_text(
+        f"🎉 <b>Buyurtmangiz qabul qilindi!</b>\n\n"
+        f"Buyurtma raqami: <b>#{order_id}</b>\nYechildi: <b>{fmt(price)} so‘m</b>\n"
+        f"Qolgan balans: <b>{fmt(get_balance(user.id))} so‘m</b>\n\n"
+        + ("⚙️ Buyurtma bajarilmoqda. Tugagach xabar beraman." if auto else "⏳ Tez orada bajariladi.")
+    )
+    await callback.message.answer("🎉")
+    await callback.answer("Buyurtma qabul qilindi")
+
+
+# ===================== SMM BUYURTMALAR HOLATI (provayderdan) =====================
+SMM_STATUS_EVERY = 300  # soniya
+
+
+async def _smm_apply_status(r, info: dict):
+    st = str(info.get("status", "")).lower()
+    oid, uid = r["id"], r["user_id"]
+    if st == "completed":
+        with conn:
+            cur = conn.execute("UPDATE orders SET status='done' WHERE id=? AND status='processing'", (oid,))
+        if cur.rowcount == 1:
+            await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi!</b>\nRahmat, yana kutamiz 🤝")
+    elif st in ("canceled", "cancelled"):
+        with conn:
+            cur = conn.execute("UPDATE orders SET status='canceled' WHERE id=? AND status='processing'", (oid,))
+            if cur.rowcount == 1:
+                conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (r["price"], uid))
+        if cur.rowcount == 1:
+            await bot.send_message(uid, f"⚠️ Buyurtma #{oid} bekor qilindi. <b>{fmt(r['price'])} so‘m</b> balansingizga qaytarildi.")
+    elif st == "partial":
+        try:
+            remains = float(info.get("remains") or 0)
+        except ValueError:
+            remains = 0
+        refund = int(r["price"] * min(max(remains, 0), r["amount"]) / r["amount"]) if r["amount"] else 0
+        with conn:
+            cur = conn.execute("UPDATE orders SET status='partial' WHERE id=? AND status='processing'", (oid,))
+            if cur.rowcount == 1 and refund > 0:
+                conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (refund, uid))
+        if cur.rowcount == 1:
+            await bot.send_message(uid, f"ℹ️ Buyurtma #{oid} qisman bajarildi. Bajarilmagan qismi uchun <b>{fmt(refund)} so‘m</b> balansingizga qaytarildi.")
+
+
+async def smm_status_worker():
+    """Har 5 daqiqada provayderdagi buyurtmalar holatini tekshiradi va foydalanuvchiga xabar beradi."""
+    await asyncio.sleep(30)
+    while True:
+        try:
+            rows = conn.execute(
+                "SELECT id,user_id,amount,price,provider_order_id FROM orders "
+                "WHERE status='processing' AND provider_order_id IS NOT NULL AND service_key NOT LIKE 'donat_%' ORDER BY id LIMIT 100"
+            ).fetchall()
+            if rows:
+                res = await smm_api("status", orders=",".join(r["provider_order_id"] for r in rows))
+                if isinstance(res, dict):
+                    for r in rows:
+                        info = res.get(str(r["provider_order_id"]))
+                        if isinstance(info, dict):
+                            try:
+                                await _smm_apply_status(r, info)
+                            except Exception:
+                                logging.exception("SMM holatini qo'llashda xato (buyurtma %s)", r["id"])
+        except Exception:
+            logging.exception("SMM holat kuzatuvchisi xatosi")
+        await asyncio.sleep(SMM_STATUS_EVERY)
+
+
+# ===================== BALANCE / TOP-UP =====================
+def balance_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="💳 Karta orqali to‘ldirish (avto)", callback_data="topup_hamyon")],
+        [IB(text="👥 Referal havolam", callback_data="ref_link")],
+    ])
+
+
+@dp.callback_query(F.data == "topup_start")
+async def topup_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(BotStates.topup_amount)
+    await callback.message.answer("💳 Qancha summa kiritmoqchisiz? Faqat raqam yuboring (masalan 10000).")
+    await callback.answer()
+
+
+@dp.message(BotStates.topup_amount)
+async def topup_amount(message: types.Message, state: FSMContext):
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("Summani raqam bilan yuboring.")
+        return
+    amount = int(message.text.strip())
+    if amount < 1000 or amount > 10_000_000:
+        await message.answer("Minimal 1 000 so‘m, maksimal 10 000 000 so‘m.")
+        return
+    await state.update_data(topup_amount=amount)
+    await state.set_state(BotStates.receipt_photo)
+    await message.answer(
+        f"💳 Karta: <code>{html.escape(CARD_NUMBER)}</code>\nSumma: <b>{fmt(amount)} so‘m</b>\n\n"
+        "To‘lovdan keyin chek rasmini yuboring."
+    )
+
+
+@dp.message(BotStates.receipt_photo, F.photo)
+async def topup_receipt(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    amount = data.get("topup_amount")
+    if not amount:
+        await state.clear()
+        await message.answer("Ariza muddati tugadi, qaytadan boshlang.")
+        return
+    file_id = message.photo[-1].file_id
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO topups(user_id,amount,photo_file_id,status,created_at) VALUES(?,?,?,'pending',?)",
+            (message.from_user.id, amount, file_id, datetime.now().isoformat(timespec="seconds")),
+        )
+        topup_id = cur.lastrowid
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        IB(text="✅ Tasdiqlash", callback_data=f"topup_ok:{topup_id}"),
+        IB(text="❌ Rad etish", callback_data=f"topup_no:{topup_id}"),
+    ]])
+    caption = (f"💳 <b>Balans to‘ldirish so‘rovi #{topup_id}</b>\n"
+               f"Foydalanuvchi: {message.from_user.id}\nSumma: {fmt(amount)} so‘m")
+    try:
+        await bot.send_photo(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
+    except Exception:
+        logging.exception("Admin uchun chek yuborilmadi")
+        with conn:
+            conn.execute("DELETE FROM topups WHERE id=?", (topup_id,))
+        await message.answer("Admin bilan bog‘lanib bo‘lmadi. Chek yuborilmadi, keyinroq urinib ko‘ring.")
+        await state.clear()
+        return
+    await message.answer("✅ Chekingiz adminga yuborildi. Tekshirilgach balansingiz to‘ldiriladi.",
+                         reply_markup=main_menu(message.from_user.id))
+    await state.clear()
+
+
+@dp.message(BotStates.receipt_photo)
+async def topup_receipt_not_photo(message: types.Message):
+    await message.answer("Chekni rasm ko‘rinishida yuboring.")
+
+
+@dp.callback_query(F.data.startswith("topup_ok:"))
+async def topup_approve(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Faqat admin tasdiqlashi mumkin.", show_alert=True)
+        return
+    topup_id = int(callback.data.split(":")[1])
+    done, row = False, None
+    with conn:
+        row = conn.execute("SELECT user_id,amount,status FROM topups WHERE id=?", (topup_id,)).fetchone()
+        if row and row["status"] == "pending":
+            cur = conn.execute("UPDATE topups SET status='approved' WHERE id=? AND status='pending'", (topup_id,))
+            if cur.rowcount == 1:
+                conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (row["amount"], row["user_id"]))
+                done = True
+    if not done:
+        await callback.answer("Bu so‘rov oldin ko‘rib chiqilgan.", show_alert=True)
+        return
+    await callback.message.edit_caption(caption=(callback.message.caption or "") + "\n\n✅ TASDIQLANDI")
+    try:
+        await bot.send_message(
+            row["user_id"],
+            f"✅ Balansingiz {fmt(row['amount'])} so‘mga to‘ldirildi. Joriy balans: {fmt(get_balance(row['user_id']))} so‘m",
+        )
+    except Exception:
+        pass
+    await callback.answer("Tasdiqlandi")
+
+
+@dp.callback_query(F.data.startswith("topup_no:"))
+async def topup_reject(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Faqat admin rad etishi mumkin.", show_alert=True)
+        return
+    topup_id = int(callback.data.split(":")[1])
+    done, row = False, None
+    with conn:
+        row = conn.execute("SELECT user_id,status FROM topups WHERE id=?", (topup_id,)).fetchone()
+        if row and row["status"] == "pending":
+            cur = conn.execute("UPDATE topups SET status='rejected' WHERE id=? AND status='pending'", (topup_id,))
+            done = cur.rowcount == 1
+    if not done:
+        await callback.answer("Bu so‘rov oldin ko‘rib chiqilgan.", show_alert=True)
+        return
+    await callback.message.edit_caption(caption=(callback.message.caption or "") + "\n\n❌ RAD ETILDI")
+    try:
+        await bot.send_message(row["user_id"], "❌ Balans to‘ldirish chekingiz rad etildi. Batafsil ma’lumot uchun admin bilan bog‘laning.")
+    except Exception:
+        pass
+    await callback.answer("Rad etildi")
+
+
+@dp.callback_query(F.data == "ref_link")
+async def referral_link(callback: types.CallbackQuery):
+    global REFERRAL_FILE_ID
+    me = await bot.get_me()
+    row = conn.execute("SELECT total_referred FROM users WHERE user_id=?", (callback.from_user.id,)).fetchone()
+    count = row["total_referred"] if row else 0
+    text = (
+        "👥 <b>Do‘stlaringizni taklif qiling!</b>\n"
+        f"Har bir do‘st uchun <b>{fmt(REFERRAL_BONUS)} so‘m</b> bonus oling 🎁\n\n"
+        f"🔗 <b>Referal havolangiz:</b>\nhttps://t.me/{me.username}?start=ref_{callback.from_user.id}\n\n"
+        f"👤 Taklif qilganlaringiz: <b>{count}</b>"
+    )
+    try:
+        if REFERRAL_FILE_ID:
+            await callback.message.answer_photo(REFERRAL_FILE_ID, caption=text)
+        elif os.path.exists(REFERRAL_IMG):
+            sent = await callback.message.answer_photo(FSInputFile(REFERRAL_IMG), caption=text)
+            REFERRAL_FILE_ID = sent.photo[-1].file_id
+        else:
+            await callback.message.answer(text)
+    except Exception:
+        logging.warning("Referal rasmi yuborilmadi", exc_info=True)
+        await callback.message.answer(text)
+    await callback.answer()
+
+
+# ===================== PROMOCODE =====================
+@dp.message(BotStates.promo)
+async def promo_process(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Promokodni matn ko‘rinishida yuboring.")
+        return
+    uid = message.from_user.id
+    ensure_user(uid, message.from_user.username or "", message.from_user.full_name or "")
+    code = message.text.strip().lower()
+    if code == VALID_PROMOCODE:
+        # Eski promokod: har bir foydalanuvchi bir marta
+        with conn:
+            cur = conn.execute(
+                "UPDATE users SET balance=balance+?, promocode_used=1 WHERE user_id=? AND promocode_used=0",
+                (PROMOCODE_REWARD, uid),
+            )
+        if cur.rowcount != 1:
+            await message.answer("⚠️ Siz bu promokoddan avval foydalanib bo‘lgansiz.")
+            await state.clear()
+            return
+        reward = PROMOCODE_REWARD
+    else:
+        row = conn.execute("SELECT reward FROM promocodes WHERE code=? AND active=1", (code,)).fetchone()
+        if not row:
+            await message.answer("❌ Promokod noto‘g‘ri yoki muddati tugagan.")
+            return
+        with conn:
+            ins = conn.execute(
+                "INSERT OR IGNORE INTO promo_uses(code,user_id,used_at) VALUES(?,?,?)",
+                (code, uid, datetime.now().isoformat(timespec="seconds")),
+            )
+            if ins.rowcount == 1:
+                conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (row["reward"], uid))
+        if ins.rowcount != 1:
+            await message.answer("⚠️ Siz bu promokoddan avval foydalanib bo‘lgansiz.")
+            await state.clear()
+            return
+        reward = row["reward"]
+    await message.answer("🎉")
+    await message.answer(
+        f"🎉 Promokod qabul qilindi! +{fmt(reward)} so‘m. Balans: {fmt(get_balance(uid))} so‘m",
+        reply_markup=main_menu(uid),
+    )
+    await state.clear()
+
+
+# ===================== CONTACT ADMIN =====================
+@dp.message(BotStates.contact)
+async def contact_process(message: types.Message, state: FSMContext):
+    user = message.from_user
+    body = (message.text or message.caption or "").strip()
+    if message.text and len(body) > 3000:
+        await message.answer("⚠️ Xabar juda uzun (3000 belgigacha). Qisqartirib yuboring.")
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO appeals(user_id,text,created_at) VALUES(?,?,?)",
+            (user.id, body, datetime.now().isoformat(timespec="seconds")),
+        )
+        appeal_id = cur.lastrowid
+    uname = f"@{html.escape(user.username)}" if user.username else "ko‘rsatilmagan"
+    line = "━━━━━━━━━━━━━━━\n"
+    header = (
+        f"📨 <b>MUROJAAT № {appeal_id}</b>\n"
+        + line +
+        f"👤 <b>F.I.Sh.:</b> {html.escape(user.full_name or '—')}\n"
+        f"🔗 <b>Username:</b> {uname}\n"
+        f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
+        f"📅 <b>Sana:</b> {now_uz()}\n"
+        + line
+    )
+    status = "📌 <b>Holat:</b> ⏳ Ko‘rib chiqilmoqda"
+    if message.text:
+        text = header + f"📝 <b>Murojaat matni:</b>\n{html.escape(body)}\n" + line + status
+        target = await notify_channel(CONTACT_CHANNEL, text)
+    else:
+        caption_part = f"📝 <b>Izoh:</b> {html.escape(body)}\n" if body else ""
+        text = header + caption_part + "📎 <b>Biriktirma:</b> quyida\n" + line + status
+        target = await notify_channel(CONTACT_CHANNEL, text)
+        if target is not None:
+            try:
+                await message.copy_to(target)
+            except Exception:
+                logging.exception("Biriktirma yuborilmadi")
+    if target is None:
+        with conn:
+            conn.execute("DELETE FROM appeals WHERE id=?", (appeal_id,))
+        await message.answer("⚠️ Murojaatni yuborib bo‘lmadi. Keyinroq urinib ko‘ring.")
+        return
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Murojaatingiz qabul qilindi!</b>\n📨 Raqami: <b>№ {appeal_id}</b>\n\n"
+        "Admin ko‘rib chiqib, siz bilan bog‘lanadi.",
+        reply_markup=main_menu(user.id),
+    )
+
+
+# ===================== MINI GAMES =====================
+GAME_PLAY_LIMIT = int(os.getenv("GAME_PLAY_LIMIT", "3"))          # har bir o'yinga imkoniyat soni (0 = cheksiz)
+GAME_PLAY_WINDOW_H = int(os.getenv("GAME_PLAY_WINDOW_H", "24"))   # necha soatda yangilanadi
+GAME_LIMIT_ADMIN_EXEMPT = os.getenv("GAME_LIMIT_ADMIN_EXEMPT", "0") == "1"  # 1 bo'lsa, admin uchun limit yo'q
+
+conn.execute('''CREATE TABLE IF NOT EXISTS game_plays (
+    user_id INTEGER NOT NULL,
+    game TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, game)
+)''')
+conn.commit()
+
+
+def consume_play(user_id: int, game: str):
+    """(ruxsat, qolgan, kutish_matni). Har bir o'yin uchun alohida limit; GAME_PLAY_WINDOW_H soatda yangilanadi. Admin ham hisobga olinadi (GAME_LIMIT_ADMIN_EXEMPT=1 bo'lsa cheksiz)."""
+    if not GAME_PLAY_LIMIT or (GAME_LIMIT_ADMIN_EXEMPT and user_id == ADMIN_ID):
+        return True, GAME_PLAY_LIMIT, ""
+    now = datetime.now(UZ_TZ)
+    with conn:
+        row = conn.execute("SELECT window_start, count FROM game_plays WHERE user_id=? AND game=?", (user_id, game)).fetchone()
+        start, count = now, 0
+        if row:
+            try:
+                start = datetime.fromisoformat(row["window_start"])
+            except ValueError:
+                start = now
+            if now - start >= timedelta(hours=GAME_PLAY_WINDOW_H):
+                start, count = now, 0
+            else:
+                count = row["count"]
+        if count >= GAME_PLAY_LIMIT:
+            mins = max(1, int((start + timedelta(hours=GAME_PLAY_WINDOW_H) - now).total_seconds() // 60))
+            h, m = divmod(mins, 60)
+            return False, 0, (f"{h} soat " if h else "") + f"{m} daqiqa"
+        conn.execute(
+            "INSERT OR REPLACE INTO game_plays(user_id,game,window_start,count) VALUES(?,?,?,?)",
+            (user_id, game, start.isoformat(timespec="seconds"), count + 1),
+        )
+    return True, GAME_PLAY_LIMIT - count - 1, ""
+
+
+def game_limit_text(wait: str) -> str:
+    return (f"⏳ <b>Limit tugadi</b>\nBu o‘yin uchun {GAME_PLAY_LIMIT} ta imkoniyatingiz ishlatildi.\n"
+            f"🔄 Yangilanishiga: <b>{wait}</b>")
+
+
+def plays_line(left: int) -> str:
+    return f"\n🎯 Qolgan imkoniyat: <b>{left}/{GAME_PLAY_LIMIT}</b>" if GAME_PLAY_LIMIT else ""
+
+
+RPS = {"rock": "🪨 Tosh", "scissors": "✂️ Qaychi", "paper": "📄 Qog‘oz"}
+RPS_WINS = {("rock", "scissors"), ("scissors", "paper"), ("paper", "rock")}
+
+
+def rps_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text=v, callback_data=f"rps:{k}") for k, v in RPS.items()],
+        [IB(text="🎮 O‘yinlar ro‘yxati", callback_data="g:menu")],
+    ])
+
+
+def coin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="🦅 Gerb", callback_data="coin:h"), IB(text="🔢 Raqam", callback_data="coin:t")],
+        [IB(text="🎮 O‘yinlar ro‘yxati", callback_data="g:menu")],
+    ])
+
+
+@dp.callback_query(F.data == "g:menu")
+async def games_menu_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("🎮 <b>Mini o‘yinlar</b>\nO‘yinni tanlang 👇", reply_markup=games_keyboard())
+    await callback.answer()
+
+
+# --- Son topish ---
+@dp.callback_query(F.data == "g:guess")
+async def game_guess_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    ok, left, wait = consume_play(callback.from_user.id, "guess")
+    if not ok:
+        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
+        await callback.answer()
+        return
+    await state.set_state(BotStates.game_guess)
+    await state.update_data(secret=random.randint(1, 100), tries=0)
+    await callback.message.answer(
+        "🔢 <b>Son topish</b>\nMen 1 dan 100 gacha son o‘yladim. <b>7 ta</b> urinishingiz bor!"
+        + plays_line(left) + "\nSonni yozing:"
+    )
+    await callback.answer()
+
+
+@dp.message(BotStates.game_guess)
+async def game_guess_process(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text.isdigit() or not 1 <= int(text) <= 100:
+        await message.answer("⚠️ 1 dan 100 gacha butun son yozing.")
+        return
+    n = int(text)
+    data = await state.get_data()
+    secret, tries = data["secret"], data["tries"] + 1
+    if n == secret:
+        await state.clear()
+        await message.answer("🏆")
+        await message.answer(f"🏆 <b>Topdingiz!</b> Son: {secret}\n🎯 Urinish: {tries}/7" + game_reward_text(message.from_user.id), reply_markup=games_back_kb("guess"))
+    elif tries >= 7:
+        await state.clear()
+        await message.answer(f"😔 Urinishlar tugadi ({tries}/7). Men o‘ylagan son: <b>{secret}</b>", reply_markup=games_back_kb("guess"))
+    else:
+        await state.update_data(tries=tries)
+        hint = "⬆️ Kattaroq son" if n < secret else "⬇️ Kichikroq son"
+        await message.answer(f"{hint}\n🎯 Urinish: {tries}/7 • qolgan: {7 - tries}")
+
+
+# --- Tosh-qaychi-qog'oz ---
+@dp.callback_query(F.data == "g:rps")
+async def game_rps_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("✊ <b>Tosh-qaychi-qog‘oz</b>\nTanlang 👇", reply_markup=rps_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rps:"))
+async def game_rps_play(callback: types.CallbackQuery):
+    mine = callback.data.split(":", 1)[1]
+    if mine not in RPS:
+        await callback.answer()
+        return
+    ok, left, wait = consume_play(callback.from_user.id, "rps")
+    if not ok:
+        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
+        await callback.answer()
+        return
+    bot_choice = random.choice(list(RPS))
+    bonus = ""
+    if mine == bot_choice:
+        result = "🤝 Durang!"
+    elif (mine, bot_choice) in RPS_WINS:
+        result = "🏆 Siz yutdingiz!"
+        bonus = game_reward_text(callback.from_user.id)
+    else:
+        result = "😎 Men yutdim!"
+    text = f"Siz: {RPS[mine]}\nMen: {RPS[bot_choice]}\n\n<b>{result}</b>{bonus}\n{plays_line(left)}"
+    if left > 0 or not GAME_PLAY_LIMIT:
+        text += "\n\nYana o‘ynaymizmi? 👇"
+        kb = rps_keyboard()
+    else:
+        kb = games_back_kb()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await callback.answer()
+
+
+# --- Zar ---
+@dp.callback_query(F.data == "g:dice")
+async def game_dice(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    ok, left, wait = consume_play(callback.from_user.id, "dice")
+    if not ok:
+        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
+        return
+    await callback.message.answer("🎲 Siz tashlaysiz...")
+    mine = await callback.message.answer_dice(emoji="🎲")
+    await callback.message.answer("🎲 Endi men tashlayman...")
+    theirs = await callback.message.answer_dice(emoji="🎲")
+    await asyncio.sleep(4)
+    a, b = mine.dice.value, theirs.dice.value
+    result = "🤝 Durang!" if a == b else ("🏆 Siz yutdingiz!" if a > b else "😎 Men yutdim!")
+    bonus = game_reward_text(callback.from_user.id) if a > b else ""
+    await callback.message.answer(
+        f"Siz: <b>{a}</b>  |  Men: <b>{b}</b>\n\n<b>{result}</b>{bonus}\n{plays_line(left)}",
+        reply_markup=games_back_kb("dice"),
+    )
+
+
+# --- Tanga ---
+@dp.callback_query(F.data == "g:coin")
+async def game_coin(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("🪙 <b>Tanga tashlash</b>\nQaysi tomon tushadi? 👇", reply_markup=coin_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("coin:"))
+async def game_coin_play(callback: types.CallbackQuery):
+    pick = callback.data.split(":", 1)[1]
+    ok, left, wait = consume_play(callback.from_user.id, "coin")
+    if not ok:
+        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
+        await callback.answer()
+        return
+    fall = random.choice(["h", "t"])
+    names = {"h": "🦅 Gerb", "t": "🔢 Raqam"}
+    result = "🏆 To‘g‘ri topdingiz!" if pick == fall else "😔 Topolmadingiz!"
+    bonus = game_reward_text(callback.from_user.id) if pick == fall else ""
+    kb = coin_keyboard() if (left > 0 or not GAME_PLAY_LIMIT) else games_back_kb()
+    await callback.message.answer(f"Tushdi: <b>{names[fall]}</b>\n\n<b>{result}</b>{bonus}\n{plays_line(left)}", reply_markup=kb)
+    await callback.answer()
+
+
+# --- Matematik viktorina ---
+def make_math():
+    op = random.choice(["+", "-", "*"])
+    if op == "*":
+        a, b = random.randint(2, 12), random.randint(2, 12)
+        ans = a * b
+    else:
+        a, b = random.randint(10, 99), random.randint(10, 99)
+        if op == "-" and b > a:
+            a, b = b, a
+        ans = a + b if op == "+" else a - b
+    sign = "×" if op == "*" else op
+    return f"{a} {sign} {b}", ans
+
+
+@dp.callback_query(F.data == "g:math")
+async def game_math_start(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    ok, left, wait = consume_play(callback.from_user.id, "math")
+    if not ok:
+        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
+        await callback.answer()
+        return
+    q, ans = make_math()
+    await state.set_state(BotStates.game_math)
+    await state.update_data(answer=ans, score=0)
+    await callback.message.answer(
+        f"🧠 <b>Matematik viktorina</b>\nHar bir savol — 1 imkoniyat. Xato qilsangiz, o‘yin tugaydi!{plays_line(left)}\n\n❓ <b>{q} = ?</b>"
+    )
+    await callback.answer()
+
+
+@dp.message(BotStates.game_math)
+async def game_math_process(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text.lstrip("-").isdigit():
+        await message.answer("⚠️ Javobni raqam bilan yozing.")
+        return
+    data = await state.get_data()
+    if int(text) == data["answer"]:
+        score = data["score"] + 1
+        bonus = game_reward_text(message.from_user.id)
+        ok, left, wait = consume_play(message.from_user.id, "math")
+        if not ok:
+            await state.clear()
+            await message.answer(
+                f"✅ To‘g‘ri! Ball: {score}{bonus}\n\n{game_limit_text(wait)}\n🏁 Natija: <b>{score}</b> ball",
+                reply_markup=games_back_kb(),
+            )
+            return
+        q, ans = make_math()
+        await state.update_data(answer=ans, score=score)
+        await message.answer(f"✅ To‘g‘ri! Ball: {score}{bonus}\n{plays_line(left)}\n\n❓ <b>{q} = ?</b>")
+    else:
+        await state.clear()
+        await message.answer(
+            f"❌ Noto‘g‘ri. To‘g‘ri javob: <b>{data['answer']}</b>\n🏁 Natija: <b>{data['score']}</b> ball",
+            reply_markup=games_back_kb("math"),
+        )
+
+
+# ===================== ADMIN =====================
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="➕ Foydalanuvchi balansini to‘ldirish", callback_data="admin_add_balance")],
+        [IB(text="📢 Xabar yuborish (hammaga)", callback_data="admin_broadcast")],
+        [IB(text="🎁 Promokod qo‘shish", callback_data="admin_promo_add")],
+        [IB(text="📋 Promokodlar", callback_data="admin_promo_list")],
+        [IB(text="📲 Ilova qo‘shish", callback_data="cat_add:app"), IB(text="📥 O‘yin qo‘shish", callback_data="cat_add:game")],
+        [IB(text="🗂 Katalogni boshqarish (o‘chirish)", callback_data="cat_manage")],
+        [IB(text="📢 Majburiy obuna", callback_data="admin_subs")],
+        [IB(text="📊 Statistika", callback_data="admin_stats")],
+    ])
+
+
+@dp.callback_query(F.data == "admin_stats")
+async def admin_stats(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    users = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+    pending_orders = conn.execute("SELECT COUNT(*) AS n FROM orders WHERE status='pending'").fetchone()["n"]
+    pending_topups = conn.execute("SELECT COUNT(*) AS n FROM topups WHERE status='pending'").fetchone()["n"]
+    total_balance = conn.execute("SELECT COALESCE(SUM(balance),0) AS n FROM users").fetchone()["n"]
+    await callback.message.answer(
+        f"📊 Foydalanuvchilar: {users}\n💰 Jami balans: {fmt(total_balance)} so‘m\n"
+        f"📦 Kutilayotgan buyurtmalar: {pending_orders}\n🧾 Kutilayotgan to‘lovlar: {pending_topups}"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_add_balance")
+async def admin_add_balance_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.set_state(BotStates.admin_add_user)
+    await callback.message.answer("Balans qo‘shiladigan foydalanuvchi Telegram ID raqamini yuboring:")
+    await callback.answer()
+
+
+@dp.message(BotStates.admin_add_user)
+async def admin_add_balance_user(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("ID raqamini yuboring.")
+        return
+    uid = int(message.text.strip())
+    if not user_exists(uid):
+        await message.answer("Foydalanuvchi bazada topilmadi.")
+        return
+    await state.update_data(admin_target=uid)
+    await state.set_state(BotStates.admin_add_amount)
+    await message.answer("Qo‘shiladigan summani yuboring:")
+
+
+@dp.message(BotStates.admin_add_amount)
+async def admin_add_balance_amount(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not message.text or not message.text.strip().isdigit() or int(message.text.strip()) <= 0:
+        await message.answer("Musbat butun summa yuboring.")
+        return
+    data = await state.get_data()
+    uid, amount = data["admin_target"], int(message.text.strip())
+    add_balance(uid, amount)
+    await message.answer(f"✅ {uid} foydalanuvchiga {fmt(amount)} so‘m qo‘shildi.", reply_markup=main_menu(ADMIN_ID))
+    try:
+        await bot.send_message(uid, f"💰 Admin balansingizga {fmt(amount)} so‘m qo‘shdi. Joriy balans: {fmt(get_balance(uid))} so‘m")
+    except Exception:
+        pass
+    await state.clear()
+
+
+@dp.callback_query(F.data == "admin_broadcast")
+async def admin_broadcast_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.set_state(BotStates.admin_broadcast)
+    await callback.message.answer("📢 Hammaga yuboriladigan xabarni yuboring (matn, rasm yoki boshqa):")
+    await callback.answer()
+
+
+@dp.message(BotStates.admin_broadcast)
+async def admin_broadcast_send(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    ids = [r["user_id"] for r in conn.execute("SELECT user_id FROM users").fetchall()]
+    ok = fail = 0
+    for uid in ids:
+        try:
+            await message.copy_to(uid)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await message.answer(f"📢 Yuborildi: {ok}\n⚠️ Yetib bormadi: {fail}", reply_markup=main_menu(ADMIN_ID))
+
+
+# ===================== ADMIN: PROMOKOD =====================
+PROMO_CODE_RE = re.compile(r"^[a-z0-9_\-]{3,32}$")
+
+
+@dp.callback_query(F.data == "admin_promo_add")
+async def admin_promo_add_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(BotStates.admin_promo_code)
+    await callback.message.answer(
+        "🎁 <b>Yangi promokod</b>\n\n"
+        "Promokod matnini yozing (3–32 belgi: lotin harf, raqam, _ yoki -).\n"
+        "Masalan: <code>yangi2026</code>"
+    )
+    await callback.answer()
+
+
+@dp.message(BotStates.admin_promo_code)
+async def admin_promo_code_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    code = (message.text or "").strip().lower()
+    if not PROMO_CODE_RE.match(code):
+        await message.answer("⚠️ Promokod 3–32 belgi bo‘lib, faqat lotin harf, raqam, _ yoki - bo‘lishi kerak.")
+        return
+    exists = conn.execute("SELECT 1 FROM promocodes WHERE code=?", (code,)).fetchone()
+    if code == VALID_PROMOCODE or exists:
+        await message.answer("⚠️ Bu promokod allaqachon mavjud. Boshqasini yozing.")
+        return
+    await state.update_data(new_promo=code)
+    await state.set_state(BotStates.admin_promo_reward)
+    await message.answer(
+        f"✅ Promokod: <code>{html.escape(code)}</code>\n\n"
+        "💰 Har bir foydalanuvchiga necha so‘m berilsin? Faqat raqam yozing (masalan 5000):"
+    )
+
+
+@dp.message(BotStates.admin_promo_reward)
+async def admin_promo_reward_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit() or not 1 <= int(t) <= 10_000_000:
+        await message.answer("⚠️ 1 dan 10 000 000 gacha butun son yozing.")
+        return
+    reward = int(t)
+    data = await state.get_data()
+    code = data.get("new_promo")
+    if not code:
+        await state.clear()
+        await message.answer("Ma’lumot topilmadi. Qaytadan boshlang.")
+        return
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO promocodes(code,reward,active,created_at) VALUES(?,?,1,?)",
+                (code, reward, datetime.now().isoformat(timespec="seconds")),
+            )
+    except sqlite3.IntegrityError:
+        await state.clear()
+        await message.answer("⚠️ Bu promokod allaqachon mavjud.")
+        return
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="📢 Hammaga e’lon qilish", callback_data=f"promo_ann:{code}")],
+    ])
+    await message.answer(
+        "🎉 <b>Promokod yaratildi!</b>\n\n"
+        f"Kod: <code>{html.escape(code)}</code>\n"
+        f"Sovg‘a: <b>{fmt(reward)} so‘m</b>\n\n"
+        "Hamma foydalanuvchi uni <b>bir martadan</b> ishlata oladi. Eski promokod ham o‘z holicha ishlaydi.",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data.startswith("promo_ann:"))
+async def admin_promo_announce(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    code = callback.data.split(":", 1)[1]
+    row = conn.execute("SELECT reward FROM promocodes WHERE code=? AND active=1", (code,)).fetchone()
+    if not row:
+        await callback.answer("Promokod topilmadi yoki o‘chirilgan", show_alert=True)
+        return
+    await callback.answer("Yuborilmoqda...")
+    text = (
+        "🎁✨ <b>YANGI PROMOKOD!</b> ✨🎁\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"🔑 Kod: <code>{html.escape(code)}</code>\n"
+        f"💎 Sovg‘a: <b>+{fmt(row['reward'])} so‘m</b> 💰\n"
+        "🎯 Har kim 1 martadan foydalanadi\n"
+        "━━━━━━━━━━━━━━━\n"
+        "👇 Pastdagi tugmani bosing va kodni yuboring 🚀"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🎁 Promokodni kiritish", callback_data="promo_enter")]])
+    ids = [r["user_id"] for r in conn.execute("SELECT user_id FROM users").fetchall()]
+    ok = fail = 0
+    for uid in ids:
+        try:
+            if PROMO_STICKER:
+                await bot.send_sticker(uid, PROMO_STICKER)
+            else:
+                await bot.send_message(uid, "🎁")  # yolg'iz emoji — Telegramda katta va harakatlanuvchi ko'rinadi
+            await bot.send_message(uid, text, reply_markup=kb)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.07)
+    await callback.message.answer(f"📢 E’lon yuborildi: {ok}\n⚠️ Yetib bormadi: {fail}")
+
+
+@dp.callback_query(F.data == "promo_enter")
+async def promo_enter(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.promo)
+    await callback.message.answer("🎁 <b>Promokodni yuboring</b> 👇\n✍️ Kodni shu yerga yozing")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_promo_list")
+async def admin_promo_list(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    rows = conn.execute(
+        "SELECT p.code, p.reward, p.active, "
+        "(SELECT COUNT(*) FROM promo_uses u WHERE u.code=p.code) AS n "
+        "FROM promocodes p ORDER BY p.created_at DESC LIMIT 20"
+    ).fetchall()
+    old_used = conn.execute("SELECT COUNT(*) AS n FROM users WHERE promocode_used=1").fetchone()["n"]
+    lines = [
+        "📋 <b>Promokodlar</b>\n",
+        f"🔸 <code>{html.escape(VALID_PROMOCODE)}</code> (eski) — {fmt(PROMOCODE_REWARD)} so‘m • ishlatilgan: {old_used}",
+    ]
+    buttons = []
+    for r in rows:
+        state_txt = "✅" if r["active"] else "🚫"
+        lines.append(f"{state_txt} <code>{html.escape(r['code'])}</code> — {fmt(r['reward'])} so‘m • ishlatilgan: {r['n']}")
+        if r["active"]:
+            buttons.append([IB(text=f"🗑 {r['code']} ni o‘chirish", callback_data=f"promo_del:{r['code']}")])
+    await callback.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("promo_del:"))
+async def admin_promo_delete(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    code = callback.data.split(":", 1)[1]
+    with conn:
+        conn.execute("UPDATE promocodes SET active=0 WHERE code=?", (code,))
+    await callback.message.answer(f"🗑 <code>{html.escape(code)}</code> o‘chirildi (endi ishlamaydi).")
+    await callback.answer("O‘chirildi")
+
+
+# ===================== ADMIN: KATALOG (qo'shish / o'chirish) =====================
+def catalog_save(kind, name, desc, file_id=None, url=None, file_name=None, file_size=None) -> int:
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO catalog(kind,name,description,file_id,url,file_name,file_size,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (kind, name, desc, file_id, url, file_name, file_size, datetime.now().isoformat(timespec="seconds")),
+        )
+        return cur.lastrowid
+
+
+@dp.callback_query(F.data.startswith("cat_add:"))
+async def cat_add_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    kind = callback.data.split(":", 1)[1]
+    if kind not in CAT_META:
+        await callback.answer()
+        return
+    meta = CAT_META[kind]
+    await state.clear()
+    await state.set_state(BotStates.cat_name)
+    await state.update_data(cat_kind=kind)
+    await callback.message.answer(f"{meta['icon']} <b>Yangi {meta['one'].lower()} qo‘shish</b>\n\n1️⃣ Nomini yozing:")
+    await callback.answer()
+
+
+@dp.message(BotStates.cat_name)
+async def cat_name_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    name = (message.text or "").strip()
+    if not 2 <= len(name) <= 60:
+        await message.answer("⚠️ Nom 2 dan 60 belgigacha bo‘lsin. Matn yozing.")
+        return
+    await state.update_data(cat_nom=name)
+    await state.set_state(BotStates.cat_desc)
+    await message.answer("2️⃣ Qisqa tavsif yozing (yoki tavsiz qoldirish uchun «-» yuboring):")
+
+
+@dp.message(BotStates.cat_desc)
+async def cat_desc_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    desc = (message.text or "").strip()
+    if desc == "-":
+        desc = ""
+    await state.update_data(cat_tavsif=desc[:500])
+    await state.set_state(BotStates.cat_file)
+    await message.answer(
+        "3️⃣ Endi <b>faylni yuboring</b> (APK, ZIP va h.k., «Fayl» sifatida, siqmasdan)\n"
+        "yoki do‘kon <b>havolasini</b> yozing (Play Market / App Store)."
+    )
+
+
+async def _cat_finish(message: types.Message, state: FSMContext, **file_kw):
+    data = await state.get_data()
+    kind, name, desc = data.get("cat_kind"), data.get("cat_nom"), data.get("cat_tavsif", "")
+    if kind not in CAT_META or not name:
+        await state.clear()
+        await message.answer("Ma’lumot eskirgan. Qaytadan boshlang.")
+        return
+    item_id = catalog_save(kind, name, desc, **file_kw)
+    await state.clear()
+    meta = CAT_META[kind]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=f"➕ Yana {meta['one'].lower()} qo‘shish", callback_data=f"cat_add:{kind}")]])
+    await message.answer(
+        f"✅ <b>Qo‘shildi!</b>\n\n{meta['icon']} {html.escape(name)}\n"
+        f"🆔 № {item_id}\n\n«{meta['title']}» bo‘limida hamma ko‘radi.",
+        reply_markup=kb,
+    )
+
+
+@dp.message(BotStates.cat_file, F.document)
+async def cat_file_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    d = message.document
+    await _cat_finish(message, state, file_id=d.file_id, file_name=d.file_name, file_size=d.file_size)
+
+
+@dp.message(BotStates.cat_file)
+async def cat_link_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    t = (message.text or "").strip()
+    if not t.lower().startswith(("http://", "https://")):
+        await message.answer("⚠️ Fayl yuboring yoki https:// bilan boshlanadigan havola yozing.")
+        return
+    await _cat_finish(message, state, url=t)
+
+
+def _delete_keyboard(rows):
+    kb = []
+    for r in rows:
+        icon = CAT_META.get(r["kind"], CAT_META["app"])["icon"]
+        kb.append([IB(text=f"🗑 {icon} {r['name']}", callback_data=f"cat_del:{r['id']}")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@dp.callback_query(F.data == "cat_manage")
+async def cat_manage(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.clear()
+    rows = conn.execute("SELECT id,kind,name FROM catalog ORDER BY id DESC LIMIT 40").fetchall()
+    if not rows:
+        await callback.message.answer("🗂 Katalog hozircha bo‘sh.")
+        await callback.answer()
+        return
+    await state.set_state(BotStates.cat_delete)
+    await callback.message.answer(
+        "🗂 <b>Katalog</b>\nO‘chirish uchun tugmani bosing yoki <b>nomini yozing</b> 👇",
+        reply_markup=_delete_keyboard(rows),
+    )
+    await callback.answer()
+
+
+@dp.message(BotStates.cat_delete)
+async def cat_delete_search(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    q = (message.text or "").strip()
+    if len(q) < 2:
+        await message.answer("⚠️ Kamida 2 ta harf yozing.")
+        return
+    rows = conn.execute(
+        "SELECT id,kind,name FROM catalog WHERE name LIKE ? ORDER BY id DESC LIMIT 10", (f"%{q}%",)
+    ).fetchall()
+    if not rows:
+        await message.answer("🔍 Topilmadi. Boshqa nom yozing.")
+        return
+    await message.answer("🔍 Topilganlar. O‘chirish uchun tanlang 👇", reply_markup=_delete_keyboard(rows))
+
+
+@dp.callback_query(F.data.startswith("cat_del:"))
+async def cat_del_confirm(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    item_id = int(callback.data.split(":", 1)[1])
+    row = conn.execute("SELECT name FROM catalog WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        await callback.answer("Allaqachon o‘chirilgan", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        IB(text="✅ Ha, o‘chirish", callback_data=f"cat_delok:{item_id}"),
+        IB(text="❌ Yo‘q", callback_data="cat_cancel"),
+    ]])
+    await callback.message.answer(f"🗑 <b>{html.escape(row['name'])}</b> o‘chirilsinmi?", reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("cat_delok:"))
+async def cat_del_do(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    item_id = int(callback.data.split(":", 1)[1])
+    with conn:
+        cur = conn.execute("DELETE FROM catalog WHERE id=?", (item_id,))
+    await callback.message.edit_text("✅ O‘chirildi." if cur.rowcount else "Allaqachon o‘chirilgan.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cat_cancel")
+async def cat_cancel(callback: types.CallbackQuery):
+    await callback.message.edit_text("❌ Bekor qilindi.")
+    await callback.answer()
+
+
+@dp.message(BotStates.cat_browse)
+async def cat_browse_input(message: types.Message, state: FSMContext):
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    kind, page, mapping = data.get("br_kind"), data.get("br_page", 0), data.get("br_map", {})
+    if kind not in CAT_META:
+        await state.clear()
+        await message.answer("Bo‘limni qaytadan tanlang 👇", reply_markup=main_menu(message.from_user.id))
+        return
+    if text == "Keyingi ➡️":
+        await show_catalog(message, state, kind, page + 1)
+        return
+    if text == "⬅️ Oldingi":
+        await show_catalog(message, state, kind, page - 1)
+        return
+    item_id = mapping.get(text)
+    if item_id is None:
+        await message.answer("👇 Pastdagi tugmalardan birini tanlang yoki «🔙 Bosh Menyu» ni bosing.")
+        return
+    if not await send_catalog_item(message, item_id):
+        await message.answer("Topilmadi (o‘chirilgan bo‘lishi mumkin). Ro‘yxat yangilanmoqda...")
+        await show_catalog(message, state, kind, page)
+
+
+@dp.message(BotStates.click_amount)
+async def click_amount_typed(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit():
+        await message.answer("⚠️ Summani raqam bilan yozing (masalan 20000).")
+        return
+    amount = int(t)
+    if not CLICK_MIN <= amount <= CLICK_MAX:
+        await message.answer(f"⚠️ Summa {fmt(CLICK_MIN)} dan {fmt(CLICK_MAX)} so‘mgacha bo‘lsin.")
+        return
+    await state.clear()
+    await send_click_invoice(message.chat.id, message.from_user.id, amount)
+
+
+@dp.message(BotStates.stars_custom)
+async def stars_custom_input(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit() or not STARS_MIN <= int(t) <= STARS_MAX:
+        await message.answer(f"⚠️ {STARS_MIN} dan {fmt(STARS_MAX)} gacha butun son yozing.")
+        return
+    await _stars_ask_user(message, state, int(t))
+
+
+@dp.message(BotStates.stars_user)
+async def stars_username_input(message: types.Message, state: FSMContext):
+    m = USERNAME_RE.match((message.text or "").strip())
+    if not m:
+        await message.answer("⚠️ Username noto‘g‘ri. Masalan: @username (5–32 belgi: lotin harf, raqam, _).")
+        return
+    target = "@" + m.group(1)
+    data = await state.get_data()
+    n, price = data.get("stars_n"), data.get("stars_price")
+    if not isinstance(n, int) or not isinstance(price, int):
+        await state.clear()
+        await message.answer("Ma’lumot eskirgan. Qaytadan boshlang.", reply_markup=main_menu(message.from_user.id))
+        return
+    valid, _nm = await check_username_api(target, n)
+    if valid is False:
+        await message.answer("⚠️ Bu @username topilmadi yoki shaxsiy akkaunt emas (kanal/guruh bo‘lmasin). Qaytadan yozing.")
+        return
+    await state.update_data(stars_user=target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_stars")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_stars")],
+    ])
+    balance = get_balance(message.from_user.id)
+    await message.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n━━━━━━━━━━━━━━━\n"
+        f"⭐ Miqdor: <b>{fmt(n)} stars</b>\n"
+        f"👤 Akkaunt: {html.escape(target)}\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{fmt(price)} so‘m</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= price else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n"
+        "👇 Hammasi to‘g‘rimi?",
+        reply_markup=kb,
+    )
+
+
+@dp.message(BotStates.donat_pid)
+async def donat_pid_input(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit() or not 4 <= len(t) <= 20:
+        await message.answer("⚠️ Player ID faqat raqamlardan iborat bo‘lsin. Qaytadan yozing.")
+        return
+    await state.update_data(dn_pid=t)
+    d = await state.get_data()
+    if d.get("dn_need"):
+        await state.set_state(BotStates.donat_zone)
+        await message.answer("🌐 Endi <b>Zone ID</b> ni yozing (masalan: 3423):")
+    else:
+        await _donat_confirm_screen(message, state)
+
+
+@dp.message(BotStates.donat_zone)
+async def donat_zone_input(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit() or not 1 <= len(t) <= 8:
+        await message.answer("⚠️ Zone ID faqat raqam bo‘lsin. Qaytadan yozing.")
+        return
+    await state.update_data(dn_zone=t)
+    await _donat_confirm_screen(message, state)
+
+
+@dp.message(BotStates.sub_link)
+async def sub_link_input(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    info = parse_sub_link(message.text or "")
+    if not info:
+        await message.answer("⚠️ Havola tanilmadi. Masalan: https://t.me/kanal, @kanal yoki https://instagram.com/akkaunt")
+        return
+    verify, note = 0, ""
+    if info["kind"] == "tg":
+        try:
+            chat = await bot.get_chat(info["chat"])
+            info["title"] = chat.title or info["title"]
+            info["chat"] = str(chat.id)
+            me = await bot.get_me()
+            m = await bot.get_chat_member(chat.id, me.id)
+            verify = 1 if m.status in ("administrator", "creator") else 0
+            if not verify:
+                note = "\n⚠️ Bot bu kanalda admin emas — obunani tekshira olmayman. Botni kanalga admin qiling."
+        except Exception:
+            note = "\n⚠️ Kanal topilmadi yoki bot unga kira olmaydi — obuna avtomatik tekshirilmaydi."
+    elif "instagram" in info["title"].lower():
+        note = "\nℹ️ Instagram obunasini tekshirib bo‘lmaydi: foydalanuvchi «Obuna bo‘ldim» tugmasini bosadi."
+    with conn:
+        conn.execute("INSERT INTO subs(kind,title,url,chat_id,verify,created_at) VALUES(?,?,?,?,?,?)",
+                     (info["kind"], info["title"], info["url"], info["chat"], verify, datetime.now().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Obuna qo‘shildi:</b> {html.escape(info['title'])}\n"
+        + ("🔎 Tekshiruv: avtomatik" if verify else "🔎 Tekshiruv: foydalanuvchi o‘zi tasdiqlaydi")
+        + note + "\n\nEndi yangi foydalanuvchilar /start bosganda shu sahifa chiqadi va obuna bo‘lmaguncha bot ishlamaydi.",
+        reply_markup=main_menu(ADMIN_ID),
+    )
+
+
+@dp.message(BotStates.hamyon_amount)
+async def hamyon_amount_input(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit():
+        await message.answer("⚠️ Summani raqam bilan yozing (masalan 25000).")
+        return
+    await state.clear()
+    await _hamyon_create(message, message.from_user, int(t))
+
+
+# ===================== STATE HANDLERS: AI (faqat shu yerda erkin yozish) =====================
+@dp.message(BotStates.ai_chat)
+async def ai_chat_process(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Iltimos, matn yuboring.")
+        return
+    data = await state.get_data()
+    history = data.get("history", [])
+    await bot.send_chat_action(message.chat.id, "typing")
+    answer = await get_ai_response(
+        message.text,
+        "Siz aqlli va do‘stona AI suhbatdoshsiz. " + MODERN_STYLE,
+        history,
+    )
+    history += [{"role": "user", "content": message.text}, {"role": "assistant", "content": answer}]
+    await state.update_data(history=history[-10:])  # oxirgi 5 ta savol-javob
+    await send_long_text(message, answer)
+
+
+@dp.message(BotStates.translate)
+async def translate_process(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Matn yuboring.")
+        return
+    if len(message.text) > 3000:
+        await message.answer("⚠️ Matn juda uzun (3000 belgigacha).")
+        return
+    data = await state.get_data()
+    code = data.get("lang")
+    if code not in LANGS:
+        await state.clear()
+        await message.answer("Tilni qaytadan tanlang 👇", reply_markup=lang_keyboard())
+        return
+    lang_name = LANGS[code][1]
+    system = (
+        f"You are a professional translator. Translate the user's text into {lang_name}. "
+        "Output ONLY the translation, with no explanations or quotes."
+    )
+    if code == "zh":
+        system += " After the translation add a new line with pinyin."
+    await bot.send_chat_action(message.chat.id, "typing")
+    answer = await get_ai_response(message.text, system)
+    await send_long_text(message, f"{LANGS[code][0]}:\n\n{answer}")
+
+
+@dp.message(BotStates.assistant)
+async def assistant_process(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Matn yuboring.")
+        return
+    data = await state.get_data()
+    mode = data.get("mode")
+    if mode not in ASSIST_MODES:
+        await state.clear()
+        await message.answer("Rejimni qaytadan tanlang 👇", reply_markup=assist_keyboard())
+        return
+    await bot.send_chat_action(message.chat.id, "typing")
+    answer = await get_ai_response(message.text, ASSIST_MODES[mode][2] + " " + MODERN_STYLE)
+    await send_long_text(message, answer)
+
+
+# ===================== FALLBACK =====================
+@dp.message(F.text)
+async def unknown_text(message: types.Message, state: FSMContext):
+    if message.text in LEGACY_BUTTONS:
+        await state.clear()
+        await message.answer("🔄 <b>Menyu yangilandi!</b>\nYangi ixcham tugmalardan foydalaning 👇",
+                             reply_markup=main_menu(message.from_user.id))
+        return
+    await message.answer("🤔 Tushunmadim. Iltimos, menyudagi tugmalardan birini tanlang 👇",
+                         reply_markup=main_menu(message.from_user.id))
+
+
+async def main():
+    global http_session
+    if ADMIN_ID:
+        ensure_user(ADMIN_ID, "", "Admin")
+    try:
+        me = await bot.get_me()
+        logging.info("✅ Bot ulandi: @%s — xabarlarni kutyapman...", me.username)
+        await setup_bot_profile()
+        if SMM_AUTO and SMM_API_URL and SMM_API_KEY:
+            asyncio.create_task(smm_status_worker())
+        if DONAT_API_KEY:
+            asyncio.create_task(donat_status_worker())
+        if HAMYON_SHOP_ID and HAMYON_SHOP_KEY:
+            asyncio.create_task(hamyon_status_worker())
+        # drop_pending_updates: bot o'chiq paytida to'planib qolgan eski xabarlarni qayta ishlamaydi
+        await dp.start_polling(bot, drop_pending_updates=True)
+    except TelegramUnauthorizedError:
+        logging.error(
+            "❌ BOT_TOKEN NOTO'G'RI yoki bekor qilingan (Unauthorized). Internet ishlayapti. "
+            "@BotFather → /mybots → botingiz → API Token ni nusxalab, .env dagi BOT_TOKEN ga qo'ying. "
+            "Diqqat: .env dagi qiymat koddagi standart qiymatdan ustun turadi."
+        )
+    except TelegramConflictError:
+        logging.error("❌ Bu bot boshqa joyda ham ishlayapti (boshqa oyna/kompyuter/server). Faqat bittasini qoldiring.")
+    except TelegramNetworkError:
+        logging.exception("❌ Internetga ulanib bo'lmadi. Ulanishni (VPN/antivirus/firewall) tekshiring.")
+    except Exception:
+        logging.exception("❌ Bot ishga tushmadi.")
+    finally:
+        if http_session and not http_session.closed:
+            await http_session.close()
+        conn.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
