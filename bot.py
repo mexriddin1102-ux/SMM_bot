@@ -5456,7 +5456,6 @@ async def main():
             await http_session.close()
         conn.close()
         await bot.session.close()
-        print("Salom")
 
 
 if __name__ == "__main__":
