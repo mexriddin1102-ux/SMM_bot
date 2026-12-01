@@ -2382,7 +2382,7 @@ async def api_purchase(action: str, idem: str, user_id: int, **params):
     """('ok', natija) | ('fail', (kod, izoh)) | ('unsure', matn). Tarmoq xatosida bir xil kalit bilan bir marta qayta uriniladi."""
     for attempt in (1, 2):
         try:
-            res = await donat_api(action, uid=user_id, idempotency_key=idem, **params)
+            res = await donat_api(action, uid=ADMIN_ID, idempotency_key=idem, **params)
         except Exception as e:
             logging.warning("API xarid xatosi (%s, urinish %s): %s", action, attempt, e)
             if attempt == 1:
