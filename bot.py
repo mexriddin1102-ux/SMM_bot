@@ -2380,6 +2380,7 @@ async def check_username_api(username: str, quantity: int | None = None):
 
 async def api_purchase(action: str, idem: str, user_id: int, **params):
     """('ok', natija) | ('fail', (kod, izoh)) | ('unsure', matn). Tarmoq xatosida bir xil kalit bilan bir marta qayta uriniladi."""
+    idem = f"{idem}-{int(_tm.time())}"  # eski kalitlar bilan to'qnashmasligi uchun (ikkala urinishda bir xil)
     for attempt in (1, 2):
         try:
             res = await donat_api(action, uid=ADMIN_ID, idempotency_key=idem, **params)
@@ -2393,11 +2394,16 @@ async def api_purchase(action: str, idem: str, user_id: int, **params):
             return "ok", res.get("result") or {}
         code = res.get("error_code")
         desc = str(res.get("description") or res.get("error") or "")
-        if code in (409, 500):
+        if code == 409:
+            low = desc.lower()
+            if "status=success" in low or "status=completed" in low:
+                m = re.search(r"order_id=([\w-]+)", desc)
+                return "ok", {"order_id": m.group(1) if m else ""}
+            return "unsure", f"{code} {desc}"
+        if code == 500:
             return "unsure", f"{code} {desc}"
         return "fail", (code, desc)
     return "unsure", ""
-
 
 async def _finish_api_order(callback, user, order_id: int, price: int, kind: str, info, *, tag: str, title: str,
                             detail: str, sync: bool, done_text: str):
