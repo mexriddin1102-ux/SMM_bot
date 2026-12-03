@@ -643,7 +643,7 @@ def smm_menu():
 def service_keyboard(network: str):
     rows = []
     for key, s in SMM_SERVICES.items():
-        if s["network"] == network:
+        if s["network"] == network and not smm_is_off(key):
             rows.append([IB(
                 text=(f"{s['name']} • {fmt(s['min'])}–{fmt(s['max'])} ta — BEPUL" if s.get("free")
               else f"{s['name']} • {fmt(smm_q0(s))} ta — {fmt(smm_price(s, smm_q0(s)))} so‘m"),
@@ -3904,6 +3904,103 @@ SMM_NET_DOMAINS = {
 SMM_AUTO = os.getenv("SMM_AUTO", "1") == "1"   # 1 = buyurtmalar provayderga avtomatik yuboriladi
 
 
+# ===================== SMM: XIZMATNI AVTOMATIK YASHIRISH / OCHISH =====================
+SMM_OFF_HOURS = int(os.getenv("SMM_OFF_HOURS", "6"))         # provayder rad etsa, xizmat necha soatga yashiriladi
+SMM_SYNC_EVERY = int(os.getenv("SMM_SYNC_EVERY", "600"))      # provayder ro'yxatini tekshirish oralig'i (soniya)
+# Provayder xatosida shu so'zlardan biri bo'lsa, xizmatning o'zi muammoli (balans yoki miqdor xatosi EMAS).
+# Kerak bo'lsa shu ro'yxatga yangi so'z qo'shing.
+_SMM_BAD_WORDS = ("taqiq", "запрещ", "forbidden", "not allowed", "disabled", "inactive",
+                  "incorrect service", "invalid service", "service not found", "mavjud emas")
+_SMM_ALERT_AT: dict = {}
+
+
+def smm_should_hide(err: str) -> bool:
+    e = (err or "").lower()
+    return any(w in e for w in _SMM_BAD_WORDS)
+
+
+def smm_is_off(key: str) -> bool:
+    """True bo'lsa xizmat menyuda ko'rinmaydi va buyurtma qabul qilinmaydi."""
+    if get_setting(f"smm_gone_{key}"):          # provayder ro'yxatidan yo'qolgan (qaytguncha yashirin)
+        return True
+    v = get_setting(f"smm_off_{key}")           # vaqtinchalik yashirilgan (muddati tugagach o'zi ochiladi)
+    try:
+        return bool(v) and time.time() < float(v)
+    except ValueError:
+        return False
+
+
+def smm_hide(key: str, hours: float = None) -> None:
+    set_setting(f"smm_off_{key}", time.time() + 3600 * (hours or SMM_OFF_HOURS))
+
+
+def smm_show(key: str) -> None:
+    with conn:
+        conn.execute("DELETE FROM settings WHERE key IN (?,?)", (f"smm_off_{key}", f"smm_gone_{key}"))
+
+
+def smm_alert_ok(key: str, gap: int = 1800) -> bool:
+    """Bir xil xizmat bo'yicha ogohlantirish 30 daqiqada bir martadan ko'p yuborilmasin."""
+    now = time.time()
+    if now - _SMM_ALERT_AT.get(key, 0) < gap:
+        return False
+    _SMM_ALERT_AT[key] = now
+    return True
+
+
+async def smm_services_worker():
+    """Provayderdagi xizmatlar ro'yxatini tekshiradi: yo'qolganini yashiradi, qaytganini ochadi."""
+    await asyncio.sleep(60)
+    miss: dict = {}
+    while True:
+        try:
+            lst = await smm_api("services")
+            if isinstance(lst, list) and len(lst) >= 20:    # bo'sh yoki xato javobda hech narsaga tegmaymiz
+                ids = {str(it.get("service")) for it in lst if isinstance(it, dict)}
+                for key, svc in SMM_SERVICES.items():
+                    if not svc.get("sid"):
+                        continue
+                    gone = bool(get_setting(f"smm_gone_{key}"))
+                    if str(svc["sid"]) in ids:
+                        miss[key] = 0
+                        if gone:
+                            smm_show(key)
+                            await notify_channel("", f"✅ <b>SMM xizmat qaytdi — yana ochildi</b>\n{html.escape(svc['name'])} (№ {svc['sid']})")
+                    else:
+                        miss[key] = miss.get(key, 0) + 1
+                        if miss[key] >= 3 and not gone:      # ketma-ket 3 marta topilmasa
+                            set_setting(f"smm_gone_{key}", 1)
+                            await notify_channel("", f"🚫 <b>SMM xizmat provayderda topilmadi — yashirildi</b>\n{html.escape(svc['name'])} (№ {svc['sid']})\n"
+                                                     "Qaytib kelsa o‘zi ochiladi.")
+        except Exception:
+            logging.exception("SMM xizmatlar kuzatuvchisi xatosi")
+        await asyncio.sleep(SMM_SYNC_EVERY)
+
+
+@dp.message(Command("smmoffs"), F.from_user.id == ADMIN_ID)
+async def admin_smm_offs(message: types.Message):
+    """Admin: hozir yashirilgan xizmatlar ro'yxati."""
+    rows = []
+    for k in SMM_SERVICES:
+        if get_setting(f"smm_gone_{k}"):
+            rows.append(f"<code>{k}</code> — provayderda topilmadi")
+        elif smm_is_off(k):
+            left = max(1, int((float(get_setting(f"smm_off_{k}")) - time.time()) / 60))
+            rows.append(f"<code>{k}</code> — yashirin, ~{left} daqiqadan keyin qaytadi")
+    await message.answer("🚫 <b>Yashirilgan xizmatlar:</b>\n" + "\n".join(rows) + "\n\nQo‘lda ochish: <code>/smmon kalit</code>"
+                         if rows else "✅ Hamma xizmat yoqilgan.")
+
+
+@dp.message(Command("smmon"), F.from_user.id == ADMIN_ID)
+async def admin_smm_on(message: types.Message, command: CommandObject):
+    key = (command.args or "").strip()
+    if key not in SMM_SERVICES:
+        await message.answer("Foydalanish: <code>/smmon kalit</code> (kalitlar: /smmprices, yashirinlar: /smmoffs)")
+        return
+    smm_show(key)
+    await message.answer(f"✅ <code>{key}</code> yana ochildi.")
+
+
 SMM_MIN_PER_1000 = int(os.getenv("SMM_MIN_PER_1000", "3800"))   # 1000 ta uchun eng kam narx
 SMM_MIN_ORDER = int(os.getenv("SMM_MIN_ORDER", "300"))           # buyurtma uchun eng kam summa
 
@@ -4020,6 +4117,9 @@ async def smm_service_chosen(callback: types.CallbackQuery, state: FSMContext):
     if not service:
         await callback.answer("Xizmat topilmadi", show_alert=True)
         return
+    if smm_is_off(key):
+        await callback.answer("Bu xizmat hozircha mavjud emas. Boshqasini tanlang.", show_alert=True)
+        return
     await state.clear()
     await state.update_data(smm_key=key, amount=None, link=None)
     await state.set_state(BotStates.smm_amount)
@@ -4118,6 +4218,10 @@ async def confirm_smm(callback: types.CallbackQuery, state: FSMContext):
         return
     # Qayta bosib yuborishdan (ikki marta pul yechilishidan) himoya: holatni darhol tozalaymiz
     await state.clear()
+    if smm_is_off(key):
+        await callback.message.answer("⚠️ Bu xizmat hozircha mavjud emas. Boshqa xizmatni tanlang.")
+        await callback.answer()
+        return
 
     if service.get("free"):
         if user.id != ADMIN_ID and free_trials_today(user.id) >= FREE_TRIAL_PER_DAY:
@@ -4156,10 +4260,22 @@ async def confirm_smm(callback: types.CallbackQuery, state: FSMContext):
             conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, user.id))
             if order_id is not None:
                 conn.execute("DELETE FROM orders WHERE id=?", (order_id,))
-        if auto:
+        hide = bool(auto and smm_should_hide(str(e)))
+        first_time = not smm_is_off(key)
+        if hide:
+            smm_hide(key)
+        if auto and hide and first_time:        # xizmat yashirildi — adminga bir marta xabar
+            await notify_channel("", f"🚫 <b>SMM xizmat yashirildi</b> ({SMM_OFF_HOURS} soatga)\n"
+                                     f"Xizmat: {html.escape(service['name'])} (№ {service['sid']})\n"
+                                     f"<code>{html.escape(str(e)[:300])}</code>\n"
+                                     f"Qo‘lda ochish: <code>/smmon {key}</code>")
+        elif auto and not hide and smm_alert_ok(key):   # boshqa xatolar — 30 daqiqada bir marta
             await notify_channel("", f"⚠️ <b>SMM provayder xatosi</b>\nXizmat: {html.escape(service['name'])} (№ {service['sid']})\n<code>{html.escape(str(e)[:300])}</code>\n"
                                      "Provayder balansini tekshiring: /smmbalance")
-        await callback.message.edit_text("⚠️ Buyurtma hozir bajarilmadi. Pul balansingizga qaytarildi. Birozdan keyin urinib ko‘ring.")
+        if hide:
+            await callback.message.edit_text("⚠️ Bu xizmat hozircha mavjud emas. Pul balansingizga qaytarildi. Boshqa xizmatni tanlang.")
+        else:
+            await callback.message.edit_text("⚠️ Buyurtma hozir bajarilmadi. Pul balansingizga qaytarildi. Birozdan keyin urinib ko‘ring.")
         await callback.answer()
         return
 
@@ -5438,6 +5554,7 @@ async def main():
         await setup_bot_profile()
         if SMM_AUTO and SMM_API_URL and SMM_API_KEY:
             asyncio.create_task(smm_status_worker())
+            asyncio.create_task(smm_services_worker())
         if DONAT_API_KEY:
             asyncio.create_task(donat_status_worker())
         if HAMYON_SHOP_ID and HAMYON_SHOP_KEY:
