@@ -8,7 +8,9 @@ import logging
 import os
 import random
 import re
+import shutil
 import sqlite3
+import tempfile
 import time as _tm
 import time
 from datetime import datetime, timedelta, timezone
@@ -40,7 +42,8 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 ORDER_CHANNEL = os.getenv("ORDER_CHANNEL", "")          # SMM buyurtmalar kanali: @kanal_nomi yoki -100...
 CONTACT_CHANNEL = os.getenv("CONTACT_CHANNEL", "") or ORDER_CHANNEL  # "Admin bilan bog'lanish" xabarlari kanali
 CARD_NUMBER = os.getenv("CARD_NUMBER", "")
-DB_PATH = os.getenv("DB_PATH", "supreme_bot.db")
+_VOLUME = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "")   # Railway Volume (doimiy disk) ulangan bo'lsa, Railway o'zi qo'yadi
+DB_PATH = os.getenv("DB_PATH") or (os.path.join(_VOLUME, "supreme_bot.db") if _VOLUME else "supreme_bot.db")
 CLICK_PROVIDER_TOKEN = os.getenv("CLICK_PROVIDER_TOKEN", "")      # BotFather -> Payments -> CLICK dan olingan token
 CLICK_MIN = int(os.getenv("CLICK_MIN", "1000"))                  # minimal summa (so'm)
 CLICK_MAX = int(os.getenv("CLICK_MAX", "5000000"))               # maksimal summa (so'm)
@@ -117,7 +120,14 @@ def now_uz() -> str:
 # ===================== ANIMATSIYALI (CUSTOM) EMOJI =====================
 # Admin botga animatsiyali emoji yuborsa, bot ularning ID sini emoji_ids.json ga saqlaydi.
 # Shundan keyin botning HAMMA xabarlaridagi mos emojilar avtomatik animatsiyali emojiga almashadi.
-EMOJI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji_ids.json")
+EMOJI_FILE = os.path.join(_VOLUME or os.path.dirname(os.path.abspath(__file__)), "emoji_ids.json")
+if _VOLUME and not os.path.exists(EMOJI_FILE):
+    _bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji_ids.json")
+    if os.path.exists(_bundled):
+        try:
+            shutil.copyfile(_bundled, EMOJI_FILE)
+        except OSError:
+            pass
 EMOJI_IDS: dict = {}      # {"✨": "5368324170671202286", ...}
 BTN_ICON_OK = True       # tugma ikonkalari (icon_custom_emoji_id) rad etilsa, avtomatik o'chadi
 EMOJI_OK = True           # Telegram rad etsa, avtomatik o'chadi (oddiy emojiga qaytadi)
@@ -611,6 +621,10 @@ class BotStates(StatesGroup):
     stars_user = State()
     donat_pid = State()
     donat_zone = State()
+    gift_peer = State()
+    gift_note = State()
+    post_url = State()
+    post_count = State()
     sub_link = State()
     hamyon_amount = State()
     admin_promo_reward = State()
@@ -2405,7 +2419,7 @@ async def api_purchase(action: str, idem: str, user_id: int, **params):
     return "unsure", ""
 
 async def _finish_api_order(callback, user, order_id: int, price: int, kind: str, info, *, tag: str, title: str,
-                            detail: str, sync: bool, done_text: str):
+                            detail: str, sync: bool, done_text: str, eta: str = "Odatda 1–5 daqiqa."):
     """Xarid natijasiga qarab: muvaffaqiyat / pulni qaytarish / tekshiruvga qoldirish."""
     uname = f"@{html.escape(user.username)}" if user.username else "ko‘rsatilmagan"
     if kind == "ok":
@@ -2440,7 +2454,7 @@ async def _finish_api_order(callback, user, order_id: int, price: int, kind: str
         await callback.message.edit_text(
             f"🎉 <b>{done_text}</b>\n\nBuyurtma raqami: <b>#{order_id}</b>\nYechildi: <b>{fmt(price)} so‘m</b>\n"
             f"Qolgan balans: <b>{fmt(get_balance(user.id))} so‘m</b>"
-            + ("" if sync else "\n\n⏱ Odatda 1–5 daqiqa. Tugagach xabar beraman.")
+            + ("" if sync else f"\n\n⏱ {eta} Tugagach xabar beraman.")
         )
         await callback.message.answer("🎉")
         await callback.answer("Buyurtma qabul qilindi")
@@ -3494,12 +3508,37 @@ def _donat_game_title(game: str) -> str:
     return f"🎮 {name or game}"
 
 
+def donat_home_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="🎮 O‘yinlarga Donat", callback_data="dn_games"), IB(text="🎁 Giftlar", callback_data="dn_gifts")],
+        [IB(text="⭐ Post Stars", callback_data="dn_post")],
+    ])
+
+
+DONAT_HOME_TEXT = ("🎮 <b>Donat</b> va 🎁 <b>Gift sovg‘alar</b> bo‘limiga xush kelibsiz!\n\n"
+                   "O‘zingizga kerakli xizmatni tanlang 👇")
+
+
 @dp.message(F.text == BTN_DONAT)
 async def donat_menu(message: types.Message, state: FSMContext):
     await state.clear()
+    await message.answer(DONAT_HOME_TEXT, reply_markup=donat_home_kb())
+
+
+@dp.callback_query(F.data == "dn_home")
+async def donat_home_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await callback.message.edit_text(DONAT_HOME_TEXT, reply_markup=donat_home_kb())
+    except TelegramBadRequest:
+        await callback.message.answer(DONAT_HOME_TEXT, reply_markup=donat_home_kb())
+    await callback.answer()
+
+
+async def _donat_games_screen(message: types.Message, user_id: int):
     items = await donat_catalog()
     if not items:
-        extra = f"\n\n<b>Admin uchun sabab:</b>\n<code>{html.escape(str(_DONAT_CACHE.get('err', ''))[:400])}</code>" if message.from_user.id == ADMIN_ID else ""
+        extra = f"\n\n<b>Admin uchun sabab:</b>\n<code>{html.escape(str(_DONAT_CACHE.get('err', ''))[:400])}</code>" if user_id == ADMIN_ID else ""
         await message.answer("⚠️ Donat ro‘yxatini hozir olib bo‘lmadi. Birozdan keyin urinib ko‘ring." + extra)
         return
     games = []
@@ -3507,11 +3546,19 @@ async def donat_menu(message: types.Message, state: FSMContext):
         if it["game"] not in games:
             games.append(it["game"])
     rows = [[IB(text=_donat_game_title(g), callback_data=f"dn_g:{g}")] for g in games]
+    rows.append([IB(text="⬅️ Donat menyusi", callback_data="dn_home")])
     await message.answer(
         "🎮 <b>O‘yin donati</b>\n━━━━━━━━━━━━━━━\nQaysi o‘yin uchun to‘ldiramiz? 👇\n"
         "⚡ UC / almaz o‘yin ID ingizga to‘g‘ridan-to‘g‘ri tushadi.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
+
+
+@dp.callback_query(F.data == "dn_games")
+async def donat_games_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await _donat_games_screen(callback.message, callback.from_user.id)
+    await callback.answer()
 
 
 async def _donat_list(target, game: str, page: int, edit: bool):
@@ -3660,7 +3707,10 @@ async def _donat_apply_status(r, info: dict):
         with conn:
             cur = conn.execute("UPDATE orders SET status='done' WHERE id=? AND status='processing'", (oid,))
         if cur.rowcount == 1:
-            await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi!</b>\n{html.escape(r['service_name'])}\nO‘yinni tekshiring 🎮")
+            key = r["service_key"] or ""
+            hint = ("Sovg‘a qabul qiluvchiga yetib bordi 🎁" if key.startswith("donat_gift_")
+                    else "Postingizni tekshiring ⭐" if key == "donat_pstars" else "O‘yinni tekshiring 🎮")
+            await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi!</b>\n{html.escape(r['service_name'])}\n{hint}")
     elif st in ("failed", "refunded"):
         with conn:
             cur = conn.execute("UPDATE orders SET status='failed' WHERE id=? AND status='processing'", (oid,))
@@ -3675,7 +3725,7 @@ async def donat_status_worker():
     while True:
         try:
             rows = conn.execute(
-                "SELECT id,user_id,price,service_name,provider_order_id FROM orders "
+                "SELECT id,user_id,price,service_name,service_key,provider_order_id FROM orders "
                 "WHERE service_key LIKE 'donat_%' AND status='processing' AND provider_order_id != '' ORDER BY id LIMIT 12"
             ).fetchall()
             for r in rows:
@@ -3689,6 +3739,512 @@ async def donat_status_worker():
         except Exception:
             logging.exception("Donat holat kuzatuvchisi xatosi")
         await asyncio.sleep(45)
+
+
+# ===================== BAZA ZAXIRASI (backup / restore) =====================
+BACKUP_EVERY_HOURS = int(os.getenv("BACKUP_EVERY_HOURS", "24"))     # avto-zaxira oralig'i (soat), 0 = o'chiq
+RESTORE_MAX_BYTES = 20 * 1024 * 1024                                 # Telegram bot yuklab ola oladigan fayl chegarasi
+
+
+def db_stats(c=None) -> tuple:
+    """(foydalanuvchilar soni, jami balans)"""
+    row = (c or conn).execute("SELECT COUNT(*), COALESCE(SUM(balance),0) FROM users").fetchone()
+    return int(row[0]), int(row[1])
+
+
+def db_is_persistent() -> bool:
+    """Railway'da baza doimiy diskda (Volume) turibdimi? Railway bo'lmasa (o'z kompyuter/VPS) fayl o'chmaydi."""
+    if not (os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID")):
+        return True
+    vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "")
+    return bool(vol) and os.path.abspath(DB_PATH).startswith(os.path.abspath(vol))
+
+
+async def send_db_backup(chat_id: int, title: str) -> bool:
+    tmp = os.path.join(tempfile.gettempdir(), f"verixuz_{datetime.now():%Y%m%d_%H%M%S}.db")
+    try:
+        conn.commit()
+        dst = sqlite3.connect(tmp)
+        try:
+            conn.backup(dst)          # to'liq va izchil nusxa (WAL ham hisobga olinadi)
+        finally:
+            dst.close()
+        users, total = db_stats()
+        await bot.send_document(
+            chat_id, FSInputFile(tmp),
+            caption=f"{title}\n👥 Foydalanuvchilar: {users}\n💰 Jami balans: {fmt(total)} so‘m",
+        )
+        return True
+    except Exception:
+        logging.exception("Baza zaxirasini yuborib bo'lmadi")
+        return False
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+async def db_backup_worker():
+    await asyncio.sleep(120)
+    while True:
+        await send_db_backup(ADMIN_ID, "💾 Avto-zaxira")
+        await asyncio.sleep(max(1, BACKUP_EVERY_HOURS) * 3600)
+
+
+async def startup_report():
+    try:
+        users, total = db_stats()
+        if db_is_persistent():
+            tail = "✅ Baza doimiy diskda."
+        else:
+            tail = ("⚠️ <b>DIQQAT: baza doimiy diskda emas!</b> Har safar qayta deploy qilinganda foydalanuvchilar va "
+                    "balanslar O‘CHADI. Railway’da Volume ulang (mount path: <code>/data</code>), shundan oldin /backup bilan zaxira oling.")
+        await bot.send_message(ADMIN_ID, f"🟢 Bot ishga tushdi\n🗄 Baza: <code>{html.escape(DB_PATH)}</code>\n"
+                                         f"👥 {users} ta foydalanuvchi • 💰 {fmt(total)} so‘m\n{tail}")
+    except Exception:
+        logging.exception("Ishga tushish hisoboti yuborilmadi")
+
+
+@dp.message(Command("backup"), F.from_user.id == ADMIN_ID)
+async def admin_backup(message: types.Message):
+    """Admin: bazaning to'liq nusxasini fayl qilib yuboradi."""
+    if not await send_db_backup(message.chat.id, "💾 Baza zaxirasi"):
+        await message.answer("⚠️ Zaxira yuborilmadi (Railway loglarini tekshiring).")
+
+
+@dp.message(F.document, F.from_user.id == ADMIN_ID, F.caption.startswith("/restore"))
+async def admin_restore(message: types.Message):
+    """Admin: .db faylni shu buyruq izohi (caption: /restore) bilan yuborsa, baza tiklanadi."""
+    doc = message.document
+    if (doc.file_size or 0) > RESTORE_MAX_BYTES:
+        await message.answer("⚠️ Fayl 20 MB dan katta, Telegram orqali tiklab bo‘lmaydi. Railway CLI bilan yuklang "
+                             "(railway volume files upload).")
+        return
+    tmp = os.path.join(tempfile.gettempdir(), f"restore_{datetime.now():%Y%m%d_%H%M%S}.db")
+    try:
+        await bot.download(doc, destination=tmp)
+        src = sqlite3.connect(tmp)
+        try:
+            if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("fayl buzilgan")
+            tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"users", "orders"} <= tables:
+                raise ValueError("bu VerixUz bazasi emas (users/orders jadvallari yo‘q)")
+            new_users, new_total = db_stats(src)
+            # tiklash qaytarilmaydi: avval hozirgi bazani adminga yuboramiz
+            await send_db_backup(message.chat.id, "💾 Tiklashdan OLDINGI baza (xavfsizlik nusxasi)")
+            conn.commit()
+            src.backup(conn)
+        finally:
+            src.close()
+        await message.answer(
+            f"✅ Baza tiklandi.\n👥 {new_users} ta foydalanuvchi • 💰 {fmt(new_total)} so‘m\n\n"
+            "Endi Railway’da xizmatni <b>Restart</b> qiling (xizmat → ⋮ → Restart), shunda hamma narsa yangi bazaga to‘liq o‘tadi."
+        )
+    except Exception as e:
+        logging.exception("Bazani tiklab bo'lmadi")
+        await message.answer(f"❌ Tiklanmadi: {html.escape(str(e))[:300]}\nHozirgi baza o‘zgarmadi.")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+# ===================== GIFT SOVG‘ALAR va POST STARS (uzbek-seen API v3) =====================
+GIFT_MARKUP_PCT = int(os.getenv("GIFT_MARKUP_PCT", "10"))             # gift ustamasi (%)
+GIFT_MARKUP_MIN = int(os.getenv("GIFT_MARKUP_MIN", "500"))            # gift ustamasi kamida (so'm)
+GIFT_PER_STAR = int(os.getenv("GIFT_PRICE_PER_STAR", "300"))          # provayder narx bermasa: 1 star = shuncha so'm
+POST_STARS_PRICE_DEFAULT = int(os.getenv("POST_STARS_PRICE", "260"))  # postga 1 star narxi (so'm), /setpoststars bilan o'zgaradi
+POST_STARS_MIN = int(os.getenv("POST_STARS_MIN", "1"))
+POST_STARS_MAX = int(os.getenv("POST_STARS_MAX", "10000"))
+GIFT_PAGE = 8
+_GIFT_CACHE = {"ts": 0.0, "data": [], "err": "", "raw": ""}
+_GIFT_LOCK = asyncio.Lock()
+_GIFT_LAST = {"oid": ""}
+POST_URL_RE = re.compile(r"^(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/(\d+)/?(?:\?\S*)?$", re.I)
+
+
+def post_stars_price_1() -> int:
+    v = get_setting("post_stars_price")
+    return int(v) if v and v.isdigit() else POST_STARS_PRICE_DEFAULT
+
+
+def post_stars_price(n: int) -> int:
+    return ((n * post_stars_price_1() + 99) // 100) * 100
+
+
+def gift_sell_price(cost: int, stars: int) -> int:
+    if cost > 0:
+        base = cost + max(int(cost * GIFT_MARKUP_PCT / 100), GIFT_MARKUP_MIN)
+    else:
+        base = stars * GIFT_PER_STAR
+    return ((int(base) + 99) // 100) * 100
+
+
+def _gift_pick(d: dict, keys):
+    for k in keys:
+        if d.get(k) not in (None, ""):
+            return d[k]
+    return None
+
+
+def _gift_parse(result) -> list:
+    """gifts_list javobini bir xil ko'rinishga keltiradi (format hujjatda ko'rsatilmagan, shuning uchun moslashuvchan)."""
+    if isinstance(result, dict):
+        found = next((result[k] for k in ("gifts", "items", "list", "data", "result") if isinstance(result.get(k), list)), None)
+        if found is None:
+            found = [dict(v, id=v.get("id", k)) for k, v in result.items() if isinstance(v, dict)]
+        result = found
+    items = []
+    for g in result or []:
+        if not isinstance(g, dict) or g.get("available") is False or g.get("sold_out") or g.get("soldout"):
+            continue
+        gid = _gift_pick(g, ("gift_id", "id", "gid"))
+        try:
+            stars = int(float(_gift_pick(g, ("stars", "star_count", "price_stars", "cost_stars")) or 0))
+            cost = int(float(_gift_pick(g, ("price_uzs", "cost_uzs")) or 0))
+        except (TypeError, ValueError):
+            continue
+        if gid is None or (stars <= 0 and cost <= 0):
+            continue
+        emoji = str(_gift_pick(g, ("emoji", "sticker_emoji")) or "🎁")
+        name = str(_gift_pick(g, ("name", "title")) or "")
+        label = f"{emoji} {name}".strip() if name and name != emoji else emoji
+        items.append({"id": str(gid), "stars": stars, "cost": cost, "label": label[:24], "price": gift_sell_price(cost, stars)})
+    items.sort(key=lambda x: (x["stars"] or x["cost"], x["id"]))
+    return items
+
+
+async def gift_catalog(force: bool = False) -> list:
+    if not force and _GIFT_CACHE["data"] and _tm.time() - _GIFT_CACHE["ts"] < 300:
+        return _GIFT_CACHE["data"]
+    res = None
+    err = ""
+    try:
+        res = await donat_api("gifts_list")
+    except Exception as e:
+        err = f"POST: {type(e).__name__}: {e}"
+    if not (isinstance(res, dict) and res.get("ok")):
+        try:
+            session = await get_session()
+            async with session.get(DONAT_API_URL, params={"action": "gifts_list", "key": DONAT_API_KEY}, headers=_DONAT_UA) as resp:
+                text = await resp.text()
+            data = json.loads(text)
+            if isinstance(data, dict):
+                res = data
+        except Exception as e:
+            err = (err + " | " if err else "") + f"GET: {type(e).__name__}: {e}"
+    if isinstance(res, dict) and res.get("ok"):
+        _GIFT_CACHE["raw"] = json.dumps(res.get("result"), ensure_ascii=False)[:1500]
+        items = _gift_parse(res.get("result"))
+        if items:
+            _GIFT_CACHE.update(ts=_tm.time(), data=items, err="")
+            return items
+        err = "Javob tanilmadi (gifts_list formati kutilganidan boshqacha)"
+    elif isinstance(res, dict):
+        err = (err + " | " if err else "") + str(res)[:300]
+    _GIFT_CACHE["err"] = err
+    logging.warning("Gift katalogi olinmadi: %s", err)
+    return _GIFT_CACHE["data"]
+
+
+_GIFT_DONE = ("completed", "success", "failed", "refunded")
+
+
+async def _gift_slot_wait(max_wait: int = 90):
+    """Provayder bir vaqtda bitta gift/post_stars qabul qiladi (aks holda 409): oldingisi tugashini kutamiz."""
+    oid = _GIFT_LAST["oid"]
+    t0 = _tm.time()
+    while oid and _tm.time() - t0 < max_wait:
+        try:
+            res = await donat_api("order_status", order_id=oid)
+            st = str((res.get("result") or {}).get("status", "")).lower() if isinstance(res, dict) else ""
+            if st in _GIFT_DONE:
+                break
+        except Exception:
+            pass
+        await asyncio.sleep(4)
+
+
+async def api_purchase_serial(action: str, idem: str, user_id: int, **params):
+    """gift / post_stars buyurtmalarini navbat bilan yuboradi (hammasi bitta uid dan ketadi)."""
+    async with _GIFT_LOCK:
+        kind, info = "unsure", ""
+        for attempt in range(3):
+            await _gift_slot_wait()
+            kind, info = await api_purchase(action, idem, user_id, **params)
+            if kind == "unsure" and "409" in str(info) and attempt < 2:
+                await asyncio.sleep(10)
+                continue
+            break
+        if kind == "ok" and isinstance(info, dict) and info.get("order_id"):
+            _GIFT_LAST["oid"] = str(info["order_id"])
+        return kind, info
+
+
+# ---------- Giftlar ----------
+async def _gift_list(message: types.Message, user_id: int, page: int, edit: bool):
+    items = await gift_catalog()
+    if not items:
+        extra = f"\n\n<b>Admin uchun sabab:</b>\n<code>{html.escape(str(_GIFT_CACHE.get('err', ''))[:400])}</code>\n/giftlist" if user_id == ADMIN_ID else ""
+        await message.answer("⚠️ Giftlar ro‘yxatini hozir olib bo‘lmadi. Birozdan keyin urinib ko‘ring." + extra)
+        return
+    pages = max(1, (len(items) + GIFT_PAGE - 1) // GIFT_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = []
+    for g in items[page * GIFT_PAGE:(page + 1) * GIFT_PAGE]:
+        star = f" • {g['stars']}⭐" if g["stars"] else ""
+        rows.append([IB(text=f"{g['label']}{star} — {fmt(g['price'])} so‘m", callback_data=f"dn_gf:{g['id']}")])
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(IB(text="◀", callback_data=f"dn_gfpg:{page - 1}"))
+        nav.append(IB(text=f"📊 {page + 1}/{pages}", callback_data="dn_noop"))
+        if page < pages - 1:
+            nav.append(IB(text="▶", callback_data=f"dn_gfpg:{page + 1}"))
+        rows.append(nav)
+    rows.append([IB(text="⬅️ Donat menyusi", callback_data="dn_home")])
+    text = "🎁 <b>Gift sovg‘alar</b>\n━━━━━━━━━━━━━━━\nSovg‘a anonim yuboriladi. Birini tanlang 👇"
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        try:
+            await message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "dn_gifts")
+async def gift_open(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await _gift_list(callback.message, callback.from_user.id, 0, edit=False)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_gfpg:"))
+async def gift_page_cb(callback: types.CallbackQuery):
+    try:
+        page = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    await _gift_list(callback.message, callback.from_user.id, page, edit=True)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_gf:"))
+async def gift_chosen(callback: types.CallbackQuery, state: FSMContext):
+    gid = callback.data.split(":", 1)[1]
+    g = next((x for x in await gift_catalog() if x["id"] == gid), None)
+    if not g:
+        await callback.answer("Sovg‘a topilmadi", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(gf_id=g["id"], gf_label=g["label"], gf_stars=g["stars"], gf_price=g["price"])
+    await state.set_state(BotStates.gift_peer)
+    await callback.message.answer(
+        f"🎁 <b>{html.escape(g['label'])}</b> — <b>{fmt(g['price'])} so‘m</b>\n\n"
+        "Sovg‘a oluvchining <b>@username</b> ini yozing (masalan: @username).\n"
+        "🕶 Sovg‘a <b>anonim</b> yuboriladi."
+    )
+    await callback.answer()
+
+
+async def _gift_confirm_screen(message: types.Message, user_id: int, state: FSMContext):
+    d = await state.get_data()
+    note = d.get("gf_note") or ""
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_dngift")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_dn")],
+    ])
+    balance = get_balance(user_id)
+    price = d["gf_price"]
+    await message.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n━━━━━━━━━━━━━━━\n"
+        f"🎁 Sovg‘a: <b>{html.escape(d['gf_label'])}</b>\n"
+        f"👤 Oluvchi: {html.escape(d['gf_peer'])}\n"
+        + (f"💬 Izoh: {html.escape(note)}\n" if note else "")
+        + "🕶 Anonim yuboriladi\n━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{fmt(price)} so‘m</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= price else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n👇 Hammasi to‘g‘rimi?",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "dn_gfskip", BotStates.gift_note)
+async def gift_note_skip(callback: types.CallbackQuery, state: FSMContext):
+    await state.update_data(gf_note="")
+    await _gift_confirm_screen(callback.message, callback.from_user.id, state)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_dngift")
+async def confirm_dngift(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    d = await state.get_data()
+    gid, label, price, peer = d.get("gf_id"), d.get("gf_label"), d.get("gf_price"), d.get("gf_peer")
+    note = (d.get("gf_note") or "")[:200]
+    if not gid or not peer or not isinstance(price, int):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()  # ikki marta bosishdan himoya
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, f"donat_gift_{gid}", f"🎁 Gift {label} → {peer}", 1, peer, price, "processing",
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    try:
+        await callback.message.edit_text("⏳ Sovg‘a yuborilmoqda, biroz kuting...")
+    except TelegramBadRequest:
+        pass
+    params = {"gift_id": gid, "peer": peer}
+    if note:
+        params["note"] = note
+    kind, info = await api_purchase_serial("gift", f"vx-gf-{order_id}", user.id, **params)
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="🎁", title="Gift buyurtma",
+        detail=f"🎁 <b>Sovg‘a:</b> {html.escape(label)}\n🎯 <b>Oluvchi:</b> {html.escape(peer)}\n"
+               + (f"💬 <b>Izoh:</b> {html.escape(note)}\n" if note else ""),
+        sync=False, done_text=f"{label} sovg‘asi {peer} ga yuborilmoqda!", eta="Odatda 5–60 soniya.",
+    )
+
+
+# ---------- Post Stars ----------
+@dp.callback_query(F.data == "dn_post")
+async def post_open(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(BotStates.post_url)
+    await callback.message.answer(
+        "⭐ <b>Post Stars</b>\n━━━━━━━━━━━━━━━\n"
+        "Kanal postiga Stars (pullik reaksiya) yuboramiz.\n"
+        f"💰 1 star = <b>{fmt(post_stars_price_1())} so‘m</b>\n\n"
+        "📌 Shartlar:\n• Kanal <b>ochiq (public)</b> bo‘lsin\n• Postda <b>Stars reaksiyasi yoqilgan</b> bo‘lsin\n\n"
+        "🔗 Post havolasini yuboring (masalan: https://t.me/kanal/123):"
+    )
+    await callback.answer()
+
+
+async def _post_confirm_screen(message: types.Message, user_id: int, state: FSMContext, n: int):
+    d = await state.get_data()
+    price = post_stars_price(n)
+    await state.update_data(ps_n=n, ps_price=price)
+    await state.set_state(None)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_dnpost")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_dn")],
+    ])
+    balance = get_balance(user_id)
+    await message.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n━━━━━━━━━━━━━━━\n"
+        f"🔗 Post: {html.escape(d['ps_url'])}\n"
+        f"⭐ Stars: <b>{fmt(n)} ta</b>\n━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{fmt(price)} so‘m</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= price else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n⚠️ Post ochiq kanalda bo‘lishi va Stars reaksiyasi yoqilgan bo‘lishi shart.",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data.startswith("dn_pc:"), BotStates.post_count)
+async def post_count_quick(callback: types.CallbackQuery, state: FSMContext):
+    try:
+        n = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    if not POST_STARS_MIN <= n <= POST_STARS_MAX:
+        await callback.answer("Miqdor noto‘g‘ri", show_alert=True)
+        return
+    await _post_confirm_screen(callback.message, callback.from_user.id, state, n)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_dnpost")
+async def confirm_dnpost(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    d = await state.get_data()
+    url, n, price = d.get("ps_url"), d.get("ps_n"), d.get("ps_price")
+    if not url or not isinstance(n, int) or not isinstance(price, int):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    await state.clear()  # ikki marta bosishdan himoya
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, "donat_pstars", f"⭐ Post Stars — {fmt(n)} ta", n, url, price, "processing",
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    try:
+        await callback.message.edit_text("⏳ Buyurtma yuborilmoqda, biroz kuting...")
+    except TelegramBadRequest:
+        pass
+    kind, info = await api_purchase_serial("post_stars", f"vx-ps-{order_id}", user.id, post_url=url, count=n)
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="⭐", title="Post Stars buyurtma",
+        detail=f"🔗 <b>Post:</b> {html.escape(url)}\n⭐ <b>Stars:</b> {fmt(n)} ta\n",
+        sync=False, done_text=f"{fmt(n)} stars postga yuborilmoqda!", eta="Odatda 5–60 soniya.",
+    )
+
+
+# ---------- admin ----------
+@dp.message(Command("setpoststars"), F.from_user.id == ADMIN_ID)
+async def admin_set_post_stars(message: types.Message, command: CommandObject):
+    """/setpoststars 260  -> postga 1 star narxi 260 so'm"""
+    arg = (command.args or "").strip().replace(" ", "")
+    if arg.isdigit() and int(arg) >= 50:
+        set_setting("post_stars_price", int(arg))
+        await message.answer(f"✅ Postga 1 star = {fmt(int(arg))} so‘m.")
+        return
+    await message.answer(f"⭐ Hozir: postga 1 star = {fmt(post_stars_price_1())} so‘m\nO‘zgartirish: <code>/setpoststars 260</code>")
+
+
+@dp.message(Command("giftlist"), F.from_user.id == ADMIN_ID)
+async def admin_giftlist(message: types.Message):
+    items = await gift_catalog(force=True)
+    if not items:
+        await message.answer(
+            f"⚠️ Giftlar ro‘yxati olinmadi.\n<code>{html.escape(str(_GIFT_CACHE.get('err', ''))[:400])}</code>\n\n"
+            f"Provayder javobi:\n<code>{html.escape(str(_GIFT_CACHE.get('raw', ''))[:800] or '—')}</code>"
+        )
+        return
+    lines = [f"{html.escape(g['label'])} • id <code>{g['id']}</code> • {g['stars']}⭐ • tannarx "
+             f"{fmt(g['cost']) if g['cost'] else '—'} • sotuv <b>{fmt(g['price'])}</b>" for g in items[:30]]
+    note = "" if all(g["cost"] for g in items) else (
+        f"\n\n⚠️ Ba’zi giftlarda tannarx yo‘q: narx 1 star = {fmt(GIFT_PER_STAR)} so‘m hisobidan qo‘yilgan "
+        "(GIFT_PRICE_PER_STAR). Birinchi buyurtmadan keyin foyda xabarini tekshiring.")
+    await message.answer(f"🎁 <b>Giftlar</b> (jami {len(items)})\n" + "\n".join(lines)
+                         + f"\n\nUstama: {GIFT_MARKUP_PCT}% (kamida {fmt(GIFT_MARKUP_MIN)} so‘m)" + note)
 
 
 @dp.message(Command("donatinfo"), F.from_user.id == ADMIN_ID)
@@ -3977,6 +4533,33 @@ async def smm_services_worker():
         await asyncio.sleep(SMM_SYNC_EVERY)
 
 
+@dp.message(Command("starscost"), F.from_user.id == ADMIN_ID)
+async def admin_stars_cost(message: types.Message):
+    """Admin: oxirgi Stars buyurtmalarida provayder haqiqatda qancha yechgani va foyda."""
+    rows = conn.execute(
+        "SELECT amount, price, provider_cost FROM orders "
+        "WHERE service_key LIKE 'stars_%' AND provider_cost IS NOT NULL "
+        "ORDER BY id DESC LIMIT 20"
+    ).fetchall()
+    if not rows:
+        await message.answer("Tannarx yozilgan Stars buyurtma hali yo‘q. Bitta kichik (50 ta) buyurtma berib, qayta urinib ko‘ring.")
+        return
+    stars = sum(r[0] for r in rows)
+    sold = sum(r[1] for r in rows)
+    cost = sum(r[2] for r in rows)
+    per_cost = cost / stars
+    per_sold = sold / stars
+    await message.answer(
+        f"⭐ <b>Stars tannarxi</b> (oxirgi {len(rows)} ta buyurtma)\n\n"
+        f"Jami: {fmt(stars)} stars\n"
+        f"Tannarx: <b>{per_cost:.1f} so‘m</b> / 1 stars\n"
+        f"Sotuv: <b>{per_sold:.1f} so‘m</b> / 1 stars\n"
+        f"Foyda: <b>{per_sold - per_cost:.1f} so‘m</b> / 1 stars\n\n"
+        f"100 stars: tannarx {fmt(round(per_cost * 100))} → sotuv {fmt(stars_price(100))} so‘m\n"
+        f"Jami foyda: {fmt(sold - cost)} so‘m"
+    )
+
+
 @dp.message(Command("smmoffs"), F.from_user.id == ADMIN_ID)
 async def admin_smm_offs(message: types.Message):
     """Admin: hozir yashirilgan xizmatlar ro'yxati."""
@@ -3999,6 +4582,32 @@ async def admin_smm_on(message: types.Message, command: CommandObject):
         return
     smm_show(key)
     await message.answer(f"✅ <code>{key}</code> yana ochildi.")
+
+
+@dp.message(Command("starscost"), F.from_user.id == ADMIN_ID)
+async def admin_stars_cost(message: types.Message):
+    """Admin: oxirgi Stars buyurtmalarining tannarxi va foydasi (provayder yechgan summa bo'yicha)."""
+    rows = conn.execute(
+        "SELECT id, amount, price, provider_cost FROM orders "
+        "WHERE service_key LIKE 'stars%' AND status='done' AND provider_cost IS NOT NULL AND amount > 0 "
+        "ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    if not rows:
+        await message.answer("ℹ️ Tannarxi yozilgan Stars buyurtma hali yo‘q.\n"
+                             "Bitta Stars buyurtma bajarilgach, bu buyruq natija ko‘rsatadi.")
+        return
+    lines, tot_amount, tot_cost, tot_price = [], 0, 0, 0
+    for oid, amount, price, cost in rows:
+        tot_amount += amount; tot_cost += cost; tot_price += price
+        lines.append(f"№{oid}: {fmt(amount)} ta | sotildi {fmt(price)} | tannarx {fmt(cost)} | "
+                     f"1 ta = {cost / amount:.1f} so‘m | foyda {fmt(price - cost)}")
+    avg_cost = tot_cost / tot_amount
+    await message.answer(
+        "⭐ <b>Stars tannarxi (oxirgi buyurtmalar)</b>\n\n" + "\n".join(lines) + "\n\n"
+        f"📊 O‘rtacha tannarx: <b>{avg_cost:.1f} so‘m</b> / 1 Stars\n"
+        f"💰 Sotuv narxi: <b>{stars_price_100() / 100:.1f} so‘m</b> / 1 Stars\n"
+        f"📈 1 Stars dan foyda: <b>{stars_price_100() / 100 - avg_cost:.1f} so‘m</b>"
+    )
 
 
 SMM_MIN_PER_1000 = int(os.getenv("SMM_MIN_PER_1000", "3800"))   # 1000 ta uchun eng kam narx
@@ -5426,6 +6035,65 @@ async def donat_zone_input(message: types.Message, state: FSMContext):
     await _donat_confirm_screen(message, state)
 
 
+@dp.message(BotStates.gift_peer)
+async def gift_peer_input(message: types.Message, state: FSMContext):
+    m = USERNAME_RE.match((message.text or "").strip())
+    if not m:
+        await message.answer("⚠️ Username noto‘g‘ri. Masalan: @username (5–32 belgi: lotin harf, raqam, _).")
+        return
+    target = "@" + m.group(1)
+    valid, _nm = await check_username_api(target)
+    if valid is False:
+        await message.answer("⚠️ Bu @username topilmadi yoki shaxsiy akkaunt emas (kanal/guruh bo‘lmasin). Qaytadan yozing.")
+        return
+    await state.update_data(gf_peer=target)
+    await state.set_state(BotStates.gift_note)
+    await message.answer(
+        "💬 Sovg‘aga izoh yozing (ixtiyoriy, 200 belgigacha) yoki izohsiz davom eting 👇",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="⏭ Izohsiz davom etish", callback_data="dn_gfskip")]]),
+    )
+
+
+@dp.message(BotStates.gift_note)
+async def gift_note_input(message: types.Message, state: FSMContext):
+    note = (message.text or "").strip()
+    if not note:
+        await message.answer("⚠️ Izohni matn bilan yozing yoki «Izohsiz davom etish» tugmasini bosing.")
+        return
+    if len(note) > 200:
+        await message.answer(f"⚠️ Izoh juda uzun ({len(note)} belgi). 200 belgigacha yozing.")
+        return
+    await state.update_data(gf_note=note)
+    await _gift_confirm_screen(message, message.from_user.id, state)
+
+
+@dp.message(BotStates.post_url)
+async def post_url_input(message: types.Message, state: FSMContext):
+    m = POST_URL_RE.match((message.text or "").strip())
+    if not m:
+        await message.answer("⚠️ Havola noto‘g‘ri. Ochiq kanal posti havolasini yuboring, masalan: https://t.me/kanal/123")
+        return
+    url = f"https://t.me/{m.group(1)}/{m.group(2)}"
+    await state.update_data(ps_url=url)
+    await state.set_state(BotStates.post_count)
+    quick = [n for n in (10, 50, 100, 500) if POST_STARS_MIN <= n <= POST_STARS_MAX]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=f"⭐ {n} — {fmt(post_stars_price(n))} so‘m", callback_data=f"dn_pc:{n}")] for n in quick])
+    await message.answer(
+        f"🔗 {html.escape(url)}\n\nNechta Stars yuboramiz? Tugmani tanlang yoki son yozing "
+        f"({fmt(POST_STARS_MIN)} – {fmt(POST_STARS_MAX)}):",
+        reply_markup=kb,
+    )
+
+
+@dp.message(BotStates.post_count)
+async def post_count_input(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip().replace(" ", "")
+    if not t.isdigit() or not POST_STARS_MIN <= int(t) <= POST_STARS_MAX:
+        await message.answer(f"⚠️ {fmt(POST_STARS_MIN)} dan {fmt(POST_STARS_MAX)} gacha butun son yozing.")
+        return
+    await _post_confirm_screen(message, message.from_user.id, state, int(t))
+
+
 @dp.message(BotStates.sub_link)
 async def sub_link_input(message: types.Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
@@ -5557,6 +6225,10 @@ async def main():
             asyncio.create_task(smm_services_worker())
         if DONAT_API_KEY:
             asyncio.create_task(donat_status_worker())
+        if ADMIN_ID:
+            asyncio.create_task(startup_report())
+            if BACKUP_EVERY_HOURS > 0:
+                asyncio.create_task(db_backup_worker())
         if HAMYON_SHOP_ID and HAMYON_SHOP_KEY:
             asyncio.create_task(hamyon_status_worker())
         # drop_pending_updates: bot o'chiq paytida to'planib qolgan eski xabarlarni qayta ishlamaydi
