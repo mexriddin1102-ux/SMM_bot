@@ -23,7 +23,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramConflictError, TelegramNetworkError, TelegramUnauthorizedError
-from aiogram.filters import CommandStart, Command, CommandObject
+from aiogram.filters import CommandStart, Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -1417,7 +1417,7 @@ def _slice16(b: bytes, start: int, end: int) -> str:
     return b[start * 2:end * 2].decode("utf-16-le", errors="ignore")
 
 
-@dp.message(F.from_user.id == ADMIN_ID, _has_custom_emoji)
+@dp.message(StateFilter(None), F.from_user.id == ADMIN_ID, _has_custom_emoji)
 async def admin_collect_emoji(message: types.Message):
     """
     Admin animatsiyali emoji yuboradi. Ikki usul:
