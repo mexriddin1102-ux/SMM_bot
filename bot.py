@@ -131,6 +131,10 @@ if _VOLUME and not os.path.exists(EMOJI_FILE):
 EMOJI_IDS: dict = {}      # {"✨": "5368324170671202286", ...}
 BTN_ICON_OK = True       # tugma ikonkalari (icon_custom_emoji_id) rad etilsa, avtomatik o'chadi
 EMOJI_OK = True           # Telegram rad etsa, avtomatik o'chadi (oddiy emojiga qaytadi)
+EMOJI_OFF_UNTIL = 0.0     # emoji vaqtincha o'chirilgan bo'lsa, shu vaqtgacha (keyin o'zi qayta yoqiladi)
+EMOJI_RETRY_SEC = int(os.getenv("EMOJI_RETRY_SEC", "1800"))
+# Faqat shu so'zlar xatoda bo'lsa, animatsiyali emoji rad etilgan deb hisoblaymiz (boshqa xatolar emojini o'chirmaydi)
+_EMOJI_ERR_WORDS = ("document_invalid", "custom emoji", "custom_emoji", "emoji", "entities", "entity")
 _FE0F = "\ufe0f"
 _EMOJI_RE = None
 _TAG_RE = re.compile(r"(<[^>]*>)")
@@ -198,13 +202,31 @@ def apply_custom_emoji(text: str) -> str:
     return "".join(parts)
 
 
+def _emoji_active() -> bool:
+    """Emoji o'chirilgan bo'lsa, belgilangan vaqt o'tgach o'zi qayta yoqiladi."""
+    global EMOJI_OK, BTN_ICON_OK
+    if (not EMOJI_OK or not BTN_ICON_OK) and EMOJI_OFF_UNTIL and _tm.time() >= EMOJI_OFF_UNTIL:
+        EMOJI_OK = BTN_ICON_OK = True
+    return EMOJI_OK
+
+
+async def _notify_emoji_off(err: str):
+    if not ADMIN_ID:
+        return
+    try:
+        await bot.send_message(ADMIN_ID, f"⚠️ Animatsiyali emoji vaqtincha o‘chirildi ({EMOJI_RETRY_SEC // 60} daqiqaga).\n"
+                                         f"Sabab: <code>{html.escape(err[:250])}</code>\nDarhol yoqish: /emojion")
+    except Exception:
+        pass
+
+
 class CustomEmojiMiddleware(BaseRequestMiddleware):
     """HTML formatdagi barcha xabarlarda oddiy emojilarni animatsiyali emojiga almashtiradi."""
 
     async def __call__(self, make_request, bot, method):
-        global EMOJI_OK, BTN_ICON_OK
+        global EMOJI_OK, BTN_ICON_OK, EMOJI_OFF_UNTIL
         originals = {}
-        if EMOJI_OK and _EMOJI_RE:
+        if _emoji_active() and _EMOJI_RE:
             pm = getattr(method, "parse_mode", None)
             html_mode = pm is not None and (not isinstance(pm, str) or pm.upper() == "HTML")
             if html_mode:
@@ -217,24 +239,33 @@ class CustomEmojiMiddleware(BaseRequestMiddleware):
                             setattr(method, attr, new)
         try:
             return await make_request(bot, method)
-        except TelegramBadRequest:
+        except TelegramBadRequest as e:
             rm = getattr(method, "reply_markup", None)
             icons = rm is not None and _has_icons(rm)
             if not originals and not icons:
                 raise
-            # Telegram animatsiyali emoji yoki tugma ikonkasini rad etdi -> oddiy ko'rinishga qaytamiz
+            err = str(e)
+            emoji_err = any(w in err.lower() for w in _EMOJI_ERR_WORDS)
+            # oddiy ko'rinishda qayta yuboramiz
             for attr, val in originals.items():
                 setattr(method, attr, val)
             if icons:
                 method.reply_markup = _strip_icons(rm)
             result = await make_request(bot, method)
-            if originals:
-                EMOJI_OK = False
-            if icons:
-                BTN_ICON_OK = False
-            logging.warning("Animatsiyali emoji/tugma ikonkasi rad etildi, oddiy ko'rinishga qaytildi (bot egasida Premium bormi?)")
+            if emoji_err:
+                # emoji/ikonka rad etildi: vaqtincha o'chiramiz (keyin o'zi qaytadi), adminga bir marta xabar
+                was_on = EMOJI_OK and BTN_ICON_OK
+                if originals:
+                    EMOJI_OK = False
+                if icons:
+                    BTN_ICON_OK = False
+                EMOJI_OFF_UNTIL = _tm.time() + EMOJI_RETRY_SEC
+                logging.warning("Animatsiyali emoji/tugma ikonkasi rad etildi: %s", err[:300])
+                if was_on:
+                    asyncio.create_task(_notify_emoji_off(err))
+            else:
+                logging.warning("Xabar emojisiz qayta yuborildi (emojiga aloqasiz xato): %s", err[:300])
             return result
-
 
 load_emoji_ids()
 bot.session.middleware(CustomEmojiMiddleware())
@@ -865,6 +896,10 @@ async def start_cmd(message: types.Message, state: FSMContext, command: CommandO
             return
     await send_welcome_animation(message)
     await send_banner(message, caption, main_menu(user.id))
+    if args == "gift":            # reklama havolasi: t.me/<bot>?start=gift
+        await _gift_list(message, user.id, 0, edit=False)
+    elif args == "donat":         # t.me/<bot>?start=donat
+        await message.answer(DONAT_HOME_TEXT, reply_markup=donat_home_kb())
 
 
 @dp.message(Command("menu"))
@@ -1415,6 +1450,15 @@ def _has_custom_emoji(m: types.Message) -> bool:
 def _slice16(b: bytes, start: int, end: int) -> str:
     """Telegram offsetlari UTF-16 birlikda: shunga mos kesish."""
     return b[start * 2:end * 2].decode("utf-16-le", errors="ignore")
+
+
+@dp.message(Command("emojion"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_on(message: types.Message):
+    """Admin: o'chib qolgan animatsiyali emojini qayta yoqadi (botni qayta ishga tushirmasdan)."""
+    global EMOJI_OK, BTN_ICON_OK, EMOJI_OFF_UNTIL
+    EMOJI_OK = BTN_ICON_OK = True
+    EMOJI_OFF_UNTIL = 0.0
+    await message.answer(f"✅ Animatsiyali emoji yoqildi. Saqlangan emojilar: {len(EMOJI_IDS)} ta.")
 
 
 @dp.message(StateFilter(None), F.from_user.id == ADMIN_ID, _has_custom_emoji)
@@ -3801,7 +3845,8 @@ async def startup_report():
             tail = ("⚠️ <b>DIQQAT: baza doimiy diskda emas!</b> Har safar qayta deploy qilinganda foydalanuvchilar va "
                     "balanslar O‘CHADI. Railway’da Volume ulang (mount path: <code>/data</code>), shundan oldin /backup bilan zaxira oling.")
         await bot.send_message(ADMIN_ID, f"🟢 Bot ishga tushdi\n🗄 Baza: <code>{html.escape(DB_PATH)}</code>\n"
-                                         f"👥 {users} ta foydalanuvchi • 💰 {fmt(total)} so‘m\n{tail}")
+                                         f"👥 {users} ta foydalanuvchi • 💰 {fmt(total)} so‘m\n"
+                                         f"🎭 Animatsiyali emoji: {len(EMOJI_IDS)} ta ({'yoqilgan' if EMOJI_OK else 'O‘CHIRILGAN'})\n{tail}")
     except Exception:
         logging.exception("Ishga tushish hisoboti yuborilmadi")
 
@@ -4245,6 +4290,20 @@ async def admin_giftlist(message: types.Message):
         "(GIFT_PRICE_PER_STAR). Birinchi buyurtmadan keyin foyda xabarini tekshiring.")
     await message.answer(f"🎁 <b>Giftlar</b> (jami {len(items)})\n" + "\n".join(lines)
                          + f"\n\nUstama: {GIFT_MARKUP_PCT}% (kamida {fmt(GIFT_MARKUP_MIN)} so‘m)" + note)
+
+
+@dp.message(Command("links"), F.from_user.id == ADMIN_ID)
+async def admin_links(message: types.Message):
+    """Admin: reklama uchun tayyor havolalar."""
+    me = await bot.get_me()
+    base = f"https://t.me/{me.username}"
+    await message.answer(
+        "🔗 <b>Reklama havolalari</b>\n\n"
+        f"🎁 Gift bo‘limi:\n<code>{base}?start=gift</code>\n\n"
+        f"🎮 Donat bo‘limi:\n<code>{base}?start=donat</code>\n\n"
+        f"🏠 Bosh sahifa:\n<code>{base}</code>",
+        disable_web_page_preview=True,
+    )
 
 
 @dp.message(Command("donatinfo"), F.from_user.id == ADMIN_ID)
