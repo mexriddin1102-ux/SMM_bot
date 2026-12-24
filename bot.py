@@ -1488,17 +1488,35 @@ async def admin_emoji_list(message: types.Message):
 
 
 @dp.message(Command("emojidel"), F.from_user.id == ADMIN_ID)
-async def admin_emoji_del(message: types.Message, command: CommandObject):
-    """Admin: /emojidel ✨  -> shu emojiga bog'langan animatsiyali emoji o'chadi (oddiy ko'rinishga qaytadi)."""
-    args = _base(command.args or "")
-    gone = [k for k in list(EMOJI_IDS) if k in args]
+async def admin_emoji_del(message: types.Message):
+    """
+    Admin: animatsiyali emojini ro'yxatdan o'chiradi (oddiy ko'rinishga qaytadi).
+      /emojidel ✨            - oddiy emoji yozsangiz, unga bog'langani o'chadi
+      /emojidel <premium>     - premium emojining o'zini yuborsangiz, aynan o'sha o'chadi
+    """
+    text = message.text or ""
+    b = text.encode("utf-16-le")
+    ents = sorted((e for e in (message.entities or []) if e.type == "custom_emoji"), key=lambda e: e.offset)
+    ids = {e.custom_emoji_id for e in ents}
+    # premium emoji o'rnidagi zaxira belgilarni tashlab, qolgan matnni olamiz (tasodifan boshqasini o'chirmaslik uchun)
+    rest, pos = "", 0
+    for e in ents:
+        rest += _slice16(b, pos, e.offset)
+        pos = e.offset + e.length
+    rest += _slice16(b, pos, len(b) // 2)
+    rest = re.sub(r"^/emojidel(@\w+)?", "", rest.strip())
+    plain = _base(rest)
+    gone = [k for k, v in list(EMOJI_IDS.items()) if v in ids or k in plain]
     if not gone:
-        await message.answer("Foydalanish: <code>/emojidel ✨</code>\nRo‘yxat: /emojilist")
+        await message.answer(
+            "Ro‘yxatda bunday emoji topilmadi.\n\nFoydalanish:\n"
+            "• <code>/emojidel ✨</code> (oddiy emoji)\n• <code>/emojidel</code> + o‘chirmoqchi bo‘lgan <b>premium emojining o‘zi</b>\n"
+            "Ro‘yxat: /emojilist")
         return
     for k in gone:
         EMOJI_IDS.pop(k, None)
     save_emoji_ids()
-    await message.answer(f"🗑 O‘chirildi: {' '.join(gone)}\nQolgan: {len(EMOJI_IDS)} ta. /start bilan tekshiring.")
+    await message.answer(f"🗑 O‘chirildi: {len(gone)} ta ({' '.join(gone)})\nQolgan: {len(EMOJI_IDS)} ta. /start bilan tekshiring.")
 
 
 @dp.message(Command("emojion"), F.from_user.id == ADMIN_ID)
