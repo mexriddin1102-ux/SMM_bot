@@ -1474,6 +1474,33 @@ def _slice16(b: bytes, start: int, end: int) -> str:
     return b[start * 2:end * 2].decode("utf-16-le", errors="ignore")
 
 
+@dp.message(Command("emojilist"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_list(message: types.Message):
+    """Admin: saqlangan emojilar ro'yxati (har biri o'zining animatsiyali ko'rinishida chiqadi)."""
+    if not EMOJI_IDS:
+        await message.answer("Ro‘yxat bo‘sh.")
+        return
+    lines = [f"{k} → <code>{v}</code>" for k, v in EMOJI_IDS.items()]
+    for i in range(0, len(lines), 40):
+        head = f"🎭 <b>Saqlangan emojilar: {len(lines)} ta</b>\n" if i == 0 else ""
+        await message.answer(head + "\n".join(lines[i:i + 40]))
+    await message.answer("O‘chirish: <code>/emojidel ✨</code> (bir nechtasini bo‘sh joy bilan yozing: <code>/emojidel ✨ 🎁</code>)")
+
+
+@dp.message(Command("emojidel"), F.from_user.id == ADMIN_ID)
+async def admin_emoji_del(message: types.Message, command: CommandObject):
+    """Admin: /emojidel ✨  -> shu emojiga bog'langan animatsiyali emoji o'chadi (oddiy ko'rinishga qaytadi)."""
+    args = _base(command.args or "")
+    gone = [k for k in list(EMOJI_IDS) if k in args]
+    if not gone:
+        await message.answer("Foydalanish: <code>/emojidel ✨</code>\nRo‘yxat: /emojilist")
+        return
+    for k in gone:
+        EMOJI_IDS.pop(k, None)
+    save_emoji_ids()
+    await message.answer(f"🗑 O‘chirildi: {' '.join(gone)}\nQolgan: {len(EMOJI_IDS)} ta. /start bilan tekshiring.")
+
+
 @dp.message(Command("emojion"), F.from_user.id == ADMIN_ID)
 async def admin_emoji_on(message: types.Message):
     """Admin: o'chib qolgan animatsiyali emojini qayta yoqadi (botni qayta ishga tushirmasdan)."""
