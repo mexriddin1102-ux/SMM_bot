@@ -10,6 +10,7 @@ import random
 import re
 import shutil
 import sqlite3
+import unicodedata
 import tempfile
 import time as _tm
 import time
@@ -144,6 +145,18 @@ def _base(ch: str) -> str:
     return ch.replace(_FE0F, "")
 
 
+EMOJI_DROPPED: list = []   # yuklashda tashlab yuborilgan noto'g'ri kalitlar (masalan «—»)
+
+
+def _is_emoji_key(k: str) -> bool:
+    """Kalit haqiqiy emoji bo'lishi kerak. «—», «•», harf yoki raqam emoji emas: ularni almashtirsa, Telegram rad etadi."""
+    if not k or len(k) > 16:
+        return False
+    if "\u20e3" not in k and any(c.isascii() and c.isalnum() for c in k):
+        return False
+    return any(unicodedata.category(c) == "So" or ord(c) >= 0x1F000 or c == "\u20e3" for c in k)
+
+
 def rebuild_emoji_re():
     global _EMOJI_RE
     keys = sorted(EMOJI_IDS, key=len, reverse=True)
@@ -154,13 +167,22 @@ def load_emoji_ids():
     global EMOJI_IDS
     try:
         with open(EMOJI_FILE, encoding="utf-8") as f:
-            EMOJI_IDS = {_base(k): str(v) for k, v in json.load(f).items()}
+            raw_ids = {_base(k): str(v) for k, v in json.load(f).items()}
+        EMOJI_IDS = {k: v for k, v in raw_ids.items() if _is_emoji_key(k)}
+        EMOJI_DROPPED[:] = [k for k in raw_ids if k not in EMOJI_IDS]
+        if EMOJI_DROPPED:
+            logging.warning("emoji_ids.json dagi noto'g'ri kalitlar tashlandi: %s", EMOJI_DROPPED)
     except FileNotFoundError:
         EMOJI_IDS = {}
     except Exception:
         logging.warning("emoji_ids.json o'qilmadi", exc_info=True)
         EMOJI_IDS = {}
     rebuild_emoji_re()
+    if EMOJI_DROPPED:
+        try:
+            save_emoji_ids()
+        except OSError:
+            logging.warning("emoji_ids.json ni tozalab yozib bo'lmadi", exc_info=True)
 
 
 def save_emoji_ids():
@@ -1487,7 +1509,7 @@ async def admin_collect_emoji(message: types.Message):
             while t > 0 and not _slice16(b, t - 1, t).isspace() and not in_custom(t - 1):
                 t -= 1
             target = _slice16(b, t, k)
-        if not target or any(c.isalnum() for c in target):
+        if not target or any(c.isalnum() for c in target) or not _is_emoji_key(_base(target)):
             target = _slice16(b, e.offset, e.offset + e.length)  # ikonkaning o'z emojisi
         found[_base(target)] = e.custom_emoji_id
 
@@ -3846,7 +3868,9 @@ async def startup_report():
                     "balanslar O‘CHADI. Railway’da Volume ulang (mount path: <code>/data</code>), shundan oldin /backup bilan zaxira oling.")
         await bot.send_message(ADMIN_ID, f"🟢 Bot ishga tushdi\n🗄 Baza: <code>{html.escape(DB_PATH)}</code>\n"
                                          f"👥 {users} ta foydalanuvchi • 💰 {fmt(total)} so‘m\n"
-                                         f"🎭 Animatsiyali emoji: {len(EMOJI_IDS)} ta ({'yoqilgan' if EMOJI_OK else 'O‘CHIRILGAN'})\n{tail}")
+                                         f"🎭 Animatsiyali emoji: {len(EMOJI_IDS)} ta ({'yoqilgan' if EMOJI_OK else 'O‘CHIRILGAN'})\n"
+                                         + (f"🧹 Noto‘g‘ri kalit o‘chirildi: {html.escape(' '.join(EMOJI_DROPPED))}\n" if EMOJI_DROPPED else "")
+                                         + tail)
     except Exception:
         logging.exception("Ishga tushish hisoboti yuborilmadi")
 
