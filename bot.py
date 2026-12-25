@@ -2,6 +2,8 @@ import asyncio
 import copy
 import html
 import inspect
+import hashlib
+import hmac
 import json
 import math
 import logging
@@ -15,9 +17,10 @@ import tempfile
 import time as _tm
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse, quote
+from urllib.parse import urlparse, quote, parse_qsl
 
 import aiohttp
+from aiohttp import web
 from dotenv import load_dotenv
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
@@ -27,6 +30,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramConflictError, Telegr
 from aiogram.filters import CommandStart, Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import WebAppInfo
 from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup,
     InlineKeyboardButton, BotCommand, FSInputFile, BufferedInputFile,
@@ -748,21 +752,12 @@ def ai_chat_kb():
 
 
 def games_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🔢 Son topish", callback_data="g:guess"),
-         IB(text="✊ Tosh-qaychi-qog‘oz", callback_data="g:rps")],
-        [IB(text="🎲 Zar tashlash", callback_data="g:dice"),
-         IB(text="🪙 Tanga", callback_data="g:coin")],
-        [IB(text="🧠 Matematik viktorina", callback_data="g:math")],
-    ])
-
-
-def games_back_kb(replay: str | None = None):
-    rows = []
-    if replay:
-        rows.append([IB(text="🔁 Yana o‘ynash", callback_data=f"g:{replay}")])
-    rows.append([IB(text="🎮 O‘yinlar ro‘yxati", callback_data="g:menu")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    """Mini o'yinlar bo'limida faqat «Kunlik bonus» tugmasi bor."""
+    if WEBAPP_URL:
+        btn = IB(text="🎁 Kunlik bonus", web_app=WebAppInfo(url=f"{WEBAPP_URL}/wheel"))
+    else:  # mini ilova manzili sozlanmagan bo'lsa, baraban chatning o'zida aylanadi
+        btn = IB(text="🎁 Kunlik bonus", callback_data="bonus:spin")
+    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
 
 # ===================== OPENROUTER AI =====================
@@ -1151,9 +1146,7 @@ _CB_TABLE = [
     ("prem:", "premium_chosen"), ("confirm_prem", "confirm_prem"), ("cancel_prem", "cancel_prem"),
     ("topup_start", "topup_start"), ("topup_click", "topup_click_start"), ("clickamt:", "click_amount_chosen"),
     ("ref_link", "referral_link"),
-    ("g:menu", "games_menu_cb"), ("g:guess", "game_guess_start"), ("g:rps", "game_rps_start"),
-    ("g:dice", "game_dice"), ("g:coin", "game_coin"), ("g:math", "game_math_start"),
-    ("rps:", "game_rps_play"), ("coin:", "game_coin_play"),
+    ("bonus:spin", "bonus_spin_cb"),
     ("admin_stats", "admin_stats"), ("admin_add_balance", "admin_add_balance_start"),
     ("admin_broadcast", "admin_broadcast_start"), ("admin_promo_add", "admin_promo_add_start"),
     ("numl:", "num_list_cb"), ("numc:", "num_country_chosen"), ("numbuy", "num_buy"), ("numcancel", "num_cancel"),
@@ -1836,7 +1829,13 @@ async def image_gen(message: types.Message, state: FSMContext):
 @dp.message(F.text == BTN_GAMES)
 async def games_start(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer(f"🎮 <b>Mini o‘yinlar</b>\nO‘ynash uchun o‘yinni tanlang 👇\n\n🎁 Har bir g‘alaba uchun +{fmt(GAME_WIN_REWARD_TIYIN // 100)} so‘m bonus!\n🎯 Har bir o‘yinga {GAME_PLAY_LIMIT} ta imkoniyat ({GAME_PLAY_WINDOW_H} soatda yangilanadi)", reply_markup=games_keyboard())
+    lo, hi = min(p for p, _ in WHEEL_PRIZES), max(p for p, _ in WHEEL_PRIZES)
+    await message.answer(
+        "🎮 <b>Mini o‘yinlar</b>\n━━━━━━━━━━━━━━━\n"
+        f"🎡 Har kuni bepul baraban aylantiring va <b>{fmt(lo)}–{fmt(hi)} so‘m</b> bonus yuting!\n"
+        f"⏳ Bonus har {BONUS_COOLDOWN_H} soatda yangilanadi.\n\nBoshlash uchun tugmani bosing 👇",
+        reply_markup=games_keyboard(),
+    )
 
 
 @dp.message(F.text == BTN_CONTACT)
@@ -3915,6 +3914,7 @@ async def startup_report():
                                          f"👥 {users} ta foydalanuvchi • 💰 {fmt(total)} so‘m\n"
                                          f"🎭 Animatsiyali emoji: {len(EMOJI_IDS)} ta ({'yoqilgan' if EMOJI_OK else 'O‘CHIRILGAN'})\n"
                                          + (f"🧹 Noto‘g‘ri kalit o‘chirildi: {html.escape(' '.join(EMOJI_DROPPED))}\n" if EMOJI_DROPPED else "")
+                                         + (f"🌐 Mini ilova: {WEBAPP_URL}\n" if WEBAPP_URL else "⚠️ Mini ilova manzili yo‘q: Railway → Settings → Networking → Generate Domain\n")
                                          + tail)
     except Exception:
         logging.exception("Ishga tushish hisoboti yuborilmadi")
@@ -5356,271 +5356,314 @@ async def contact_process(message: types.Message, state: FSMContext):
     )
 
 
-# ===================== MINI GAMES =====================
-GAME_PLAY_LIMIT = int(os.getenv("GAME_PLAY_LIMIT", "3"))          # har bir o'yinga imkoniyat soni (0 = cheksiz)
-GAME_PLAY_WINDOW_H = int(os.getenv("GAME_PLAY_WINDOW_H", "24"))   # necha soatda yangilanadi
-GAME_LIMIT_ADMIN_EXEMPT = os.getenv("GAME_LIMIT_ADMIN_EXEMPT", "0") == "1"  # 1 bo'lsa, admin uchun limit yo'q
+# ===================== KUNLIK BONUS (BARABAN MINI ILOVA) =====================
+# (so'm, og'irlik) — chizilish tartibida. Yig'indi 100: 100 dan kichik (25,35,50,75) = 70%, 100 va 150 = 20%, 175 va 200 = 10%
+WHEEL_PRIZES = [(25, 30), (100, 13), (35, 20), (175, 6), (50, 12), (150, 7), (75, 8), (200, 4)]
+BONUS_COOLDOWN_H = int(os.getenv("BONUS_COOLDOWN_H", "24"))          # necha soatda yangilanadi
+WEB_PORT = int(os.getenv("PORT", "8080"))
+_pub = os.getenv("WEBAPP_URL") or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else "")
+WEBAPP_URL = _pub.rstrip("/") if _pub.startswith("https://") else ""   # Telegram faqat https qabul qiladi
+_RNG = random.SystemRandom()
 
-conn.execute('''CREATE TABLE IF NOT EXISTS game_plays (
+conn.execute("""CREATE TABLE IF NOT EXISTS game_plays (
     user_id INTEGER NOT NULL,
     game TEXT NOT NULL,
     window_start TEXT NOT NULL,
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, game)
-)''')
+)""")
+conn.execute("""CREATE TABLE IF NOT EXISTS daily_bonus (
+    user_id INTEGER PRIMARY KEY,
+    last_spin INTEGER NOT NULL DEFAULT 0,
+    spins INTEGER NOT NULL DEFAULT 0,
+    total_won INTEGER NOT NULL DEFAULT 0
+)""")
 conn.commit()
 
 
-def consume_play(user_id: int, game: str):
-    """(ruxsat, qolgan, kutish_matni). Har bir o'yin uchun alohida limit; GAME_PLAY_WINDOW_H soatda yangilanadi. Admin ham hisobga olinadi (GAME_LIMIT_ADMIN_EXEMPT=1 bo'lsa cheksiz)."""
-    if not GAME_PLAY_LIMIT or (GAME_LIMIT_ADMIN_EXEMPT and user_id == ADMIN_ID):
-        return True, GAME_PLAY_LIMIT, ""
-    now = datetime.now(UZ_TZ)
+def wheel_draw() -> int:
+    """Yutuq indeksini og'irliklar bo'yicha tanlaydi."""
+    return _RNG.choices(range(len(WHEEL_PRIZES)), weights=[w for _, w in WHEEL_PRIZES], k=1)[0]
+
+
+def bonus_wait(user_id: int) -> int:
+    """Keyingi aylantirishgacha qolgan soniyalar (0 = hozir mumkin)."""
+    row = conn.execute("SELECT last_spin FROM daily_bonus WHERE user_id=?", (user_id,)).fetchone()
+    left = (int(row["last_spin"]) + BONUS_COOLDOWN_H * 3600 - int(time.time())) if row else 0
+    return max(0, left)
+
+
+def bonus_claim(user_id: int):
+    """Atomik: (ok, yutuq, indeks, kutish_soniya, balans). Bir marta ikki marta yutib bo'lmaydi."""
+    now = int(time.time())
+    cd = BONUS_COOLDOWN_H * 3600
     with conn:
-        row = conn.execute("SELECT window_start, count FROM game_plays WHERE user_id=? AND game=?", (user_id, game)).fetchone()
-        start, count = now, 0
-        if row:
-            try:
-                start = datetime.fromisoformat(row["window_start"])
-            except ValueError:
-                start = now
-            if now - start >= timedelta(hours=GAME_PLAY_WINDOW_H):
-                start, count = now, 0
-            else:
-                count = row["count"]
-        if count >= GAME_PLAY_LIMIT:
-            mins = max(1, int((start + timedelta(hours=GAME_PLAY_WINDOW_H) - now).total_seconds() // 60))
-            h, m = divmod(mins, 60)
-            return False, 0, (f"{h} soat " if h else "") + f"{m} daqiqa"
-        conn.execute(
-            "INSERT OR REPLACE INTO game_plays(user_id,game,window_start,count) VALUES(?,?,?,?)",
-            (user_id, game, start.isoformat(timespec="seconds"), count + 1),
-        )
-    return True, GAME_PLAY_LIMIT - count - 1, ""
+        conn.execute("INSERT OR IGNORE INTO daily_bonus(user_id,last_spin,spins,total_won) VALUES(?,0,0,0)", (user_id,))
+        last = int(conn.execute("SELECT last_spin FROM daily_bonus WHERE user_id=?", (user_id,)).fetchone()["last_spin"])
+        if now - last < cd:
+            return False, None, None, cd - (now - last), get_balance(user_id)
+        idx = wheel_draw()
+        prize = WHEEL_PRIZES[idx][0]
+        cur = conn.execute("UPDATE daily_bonus SET last_spin=?, spins=spins+1, total_won=total_won+? WHERE user_id=? AND last_spin=?",
+                           (now, prize, user_id, last))
+        if cur.rowcount != 1:
+            return False, None, None, cd, get_balance(user_id)
+        conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (prize, user_id))
+    return True, prize, idx, cd, get_balance(user_id)
 
 
-def game_limit_text(wait: str) -> str:
-    return (f"⏳ <b>Limit tugadi</b>\nBu o‘yin uchun {GAME_PLAY_LIMIT} ta imkoniyatingiz ishlatildi.\n"
-            f"🔄 Yangilanishiga: <b>{wait}</b>")
-
-
-def plays_line(left: int) -> str:
-    return f"\n🎯 Qolgan imkoniyat: <b>{left}/{GAME_PLAY_LIMIT}</b>" if GAME_PLAY_LIMIT else ""
-
-
-RPS = {"rock": "🪨 Tosh", "scissors": "✂️ Qaychi", "paper": "📄 Qog‘oz"}
-RPS_WINS = {("rock", "scissors"), ("scissors", "paper"), ("paper", "rock")}
-
-
-def rps_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text=v, callback_data=f"rps:{k}") for k, v in RPS.items()],
-        [IB(text="🎮 O‘yinlar ro‘yxati", callback_data="g:menu")],
-    ])
-
-
-def coin_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🦅 Gerb", callback_data="coin:h"), IB(text="🔢 Raqam", callback_data="coin:t")],
-        [IB(text="🎮 O‘yinlar ro‘yxati", callback_data="g:menu")],
-    ])
-
-
-@dp.callback_query(F.data == "g:menu")
-async def games_menu_cb(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.answer("🎮 <b>Mini o‘yinlar</b>\nO‘yinni tanlang 👇", reply_markup=games_keyboard())
-    await callback.answer()
-
-
-# --- Son topish ---
-@dp.callback_query(F.data == "g:guess")
-async def game_guess_start(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    ok, left, wait = consume_play(callback.from_user.id, "guess")
-    if not ok:
-        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
-        await callback.answer()
-        return
-    await state.set_state(BotStates.game_guess)
-    await state.update_data(secret=random.randint(1, 100), tries=0)
-    await callback.message.answer(
-        "🔢 <b>Son topish</b>\nMen 1 dan 100 gacha son o‘yladim. <b>7 ta</b> urinishingiz bor!"
-        + plays_line(left) + "\nSonni yozing:"
-    )
-    await callback.answer()
-
-
-@dp.message(BotStates.game_guess)
-async def game_guess_process(message: types.Message, state: FSMContext):
-    text = (message.text or "").strip()
-    if not text.isdigit() or not 1 <= int(text) <= 100:
-        await message.answer("⚠️ 1 dan 100 gacha butun son yozing.")
-        return
-    n = int(text)
-    data = await state.get_data()
-    secret, tries = data["secret"], data["tries"] + 1
-    if n == secret:
-        await state.clear()
-        await message.answer("🏆")
-        await message.answer(f"🏆 <b>Topdingiz!</b> Son: {secret}\n🎯 Urinish: {tries}/7" + game_reward_text(message.from_user.id), reply_markup=games_back_kb("guess"))
-    elif tries >= 7:
-        await state.clear()
-        await message.answer(f"😔 Urinishlar tugadi ({tries}/7). Men o‘ylagan son: <b>{secret}</b>", reply_markup=games_back_kb("guess"))
-    else:
-        await state.update_data(tries=tries)
-        hint = "⬆️ Kattaroq son" if n < secret else "⬇️ Kichikroq son"
-        await message.answer(f"{hint}\n🎯 Urinish: {tries}/7 • qolgan: {7 - tries}")
-
-
-# --- Tosh-qaychi-qog'oz ---
-@dp.callback_query(F.data == "g:rps")
-async def game_rps_start(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.answer("✊ <b>Tosh-qaychi-qog‘oz</b>\nTanlang 👇", reply_markup=rps_keyboard())
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("rps:"))
-async def game_rps_play(callback: types.CallbackQuery):
-    mine = callback.data.split(":", 1)[1]
-    if mine not in RPS:
-        await callback.answer()
-        return
-    ok, left, wait = consume_play(callback.from_user.id, "rps")
-    if not ok:
-        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
-        await callback.answer()
-        return
-    bot_choice = random.choice(list(RPS))
-    bonus = ""
-    if mine == bot_choice:
-        result = "🤝 Durang!"
-    elif (mine, bot_choice) in RPS_WINS:
-        result = "🏆 Siz yutdingiz!"
-        bonus = game_reward_text(callback.from_user.id)
-    else:
-        result = "😎 Men yutdim!"
-    text = f"Siz: {RPS[mine]}\nMen: {RPS[bot_choice]}\n\n<b>{result}</b>{bonus}\n{plays_line(left)}"
-    if left > 0 or not GAME_PLAY_LIMIT:
-        text += "\n\nYana o‘ynaymizmi? 👇"
-        kb = rps_keyboard()
-    else:
-        kb = games_back_kb()
+def verify_init_data(init_data: str, max_age: int = 6 * 3600):
+    """Telegram Mini App initData imzosini tekshiradi. To'g'ri bo'lsa foydalanuvchi (dict), aks holda None."""
     try:
-        await callback.message.edit_text(text, reply_markup=kb)
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
+    except ValueError:
+        return None
+    got = pairs.pop("hash", None)
+    if not got or not BOT_TOKEN:
+        return None
+    check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, got):
+        return None
+    try:
+        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+            return None
+        user = json.loads(pairs.get("user", ""))
+        return user if isinstance(user, dict) and isinstance(user.get("id"), int) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _fmt_wait(sec: int) -> str:
+    h, rem = divmod(int(sec), 3600)
+    return f"{h} soat {rem // 60} daqiqa" if h else f"{max(1, rem // 60)} daqiqa"
+
+
+# ---------- chatda aylantirish (mini ilova manzili sozlanmagan bo'lsa) ----------
+@dp.callback_query(F.data == "bonus:spin")
+async def bonus_spin_cb(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    ensure_user(uid, callback.from_user.username or "", callback.from_user.full_name or "")
+    wait = bonus_wait(uid)
+    if wait:
+        await callback.answer(f"⏳ Keyingi bonus: {_fmt_wait(wait)} dan keyin", show_alert=True)
+        return
+    ok, prize, _idx, _cd, bal = bonus_claim(uid)
+    if not ok:
+        await callback.answer("⏳ Bonus allaqachon olingan", show_alert=True)
+        return
+    await callback.answer()
+    msg = await callback.message.answer("🎡 Baraban aylanmoqda...")
+    await asyncio.sleep(1.8)
+    try:
+        await msg.edit_text(f"🎉 <b>Tabriklaymiz!</b>\n💰 Yutuq: <b>+{fmt(prize)} so‘m</b>\n💳 Balansingiz: {fmt(bal)} so‘m\n\n"
+                            f"⏳ Keyingi bonus {BONUS_COOLDOWN_H} soatdan keyin.")
     except TelegramBadRequest:
         pass
-    await callback.answer()
 
 
-# --- Zar ---
-@dp.callback_query(F.data == "g:dice")
-async def game_dice(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    ok, left, wait = consume_play(callback.from_user.id, "dice")
+# ---------- veb-server (Telegram Mini App) ----------
+WHEEL_HTML = r"""<!doctype html>
+<html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Kunlik bonus</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%;color:#fff;font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:radial-gradient(120% 80% at 50% 0%,#3a2a8f 0%,#1a1446 55%,#0e0a2e 100%) fixed;overflow-x:hidden}
+.wrap{max-width:480px;margin:0 auto;padding:18px 16px 30px;text-align:center}
+.date{opacity:.7;font-size:14px;text-align:left}
+h1{margin:2px 0 14px;font-size:32px;text-align:left;font-weight:800}
+.bal{display:flex;align-items:center;gap:12px;padding:14px 18px;border-radius:18px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);text-align:left}
+.coin{width:46px;height:46px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#ffe9a0,#e0a21b);display:grid;place-items:center;font-size:22px;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+.bal small{display:block;opacity:.7;font-size:13px}
+.bal b{font-size:26px}
+.stage{position:relative;width:min(88vw,380px);margin:30px auto 8px;aspect-ratio:1}
+.pointer{position:absolute;left:50%;top:-16px;transform:translateX(-50%);width:36px;height:46px;z-index:3;filter:drop-shadow(0 3px 4px rgba(0,0,0,.55))}
+.rim{position:absolute;inset:0;border-radius:50%;background:conic-gradient(#f6c453,#b9791a,#f6c453,#b9791a,#f6c453);padding:3.4%;box-shadow:0 10px 30px rgba(0,0,0,.55)}
+#wheel{width:100%;height:100%;border-radius:50%;display:block;transition:transform 5.2s cubic-bezier(.12,.72,.08,1)}
+.hub{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:27%;aspect-ratio:1;border-radius:50%;z-index:2;border:5px solid #f6c453;background:radial-gradient(circle at 35% 30%,#ff6b7d,#c4162e);color:#fff;font-weight:900;font-size:clamp(11px,3.3vw,15px);letter-spacing:.5px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.55);font-family:inherit}
+.hub:disabled{filter:grayscale(.7) brightness(.8);cursor:default}
+.info{min-height:56px;margin-top:16px;font-size:15px;opacity:.92}
+.timer{font-variant-numeric:tabular-nums;font-weight:800;font-size:24px;margin-top:4px}
+.modal{position:fixed;inset:0;background:rgba(5,3,20,.74);display:none;align-items:center;justify-content:center;z-index:10;padding:24px}
+.modal.on{display:flex}
+.card{background:linear-gradient(160deg,#352585,#1d1450);border:1px solid rgba(255,255,255,.2);border-radius:24px;padding:26px 22px;max-width:320px;width:100%;box-shadow:0 20px 50px rgba(0,0,0,.6)}
+.card .big{font-size:46px;font-weight:900;color:#ffd75e;margin:8px 0}
+.btn{margin-top:16px;width:100%;padding:13px;border:0;border-radius:14px;font-size:16px;font-weight:800;background:#f6c453;color:#2b1a00;cursor:pointer;font-family:inherit}
+</style></head><body>
+<div class="wrap">
+  <div class="date" id="date"></div>
+  <h1>Kunlik bonus</h1>
+  <div class="bal"><div class="coin">★</div><div><small>Balansingiz</small><b id="bal">...</b></div></div>
+  <div class="stage">
+    <svg class="pointer" viewBox="0 0 36 46"><path d="M18 46C18 46 2 28 2 17a16 16 0 0 1 32 0C34 28 18 46 18 46z" fill="#e5213f" stroke="#ffd75e" stroke-width="3"/><circle cx="18" cy="17" r="6" fill="#ffd75e"/></svg>
+    <div class="rim"><canvas id="wheel"></canvas></div>
+    <button class="hub" id="hub" disabled>BOSING</button>
+  </div>
+  <div class="info" id="info">Yuklanmoqda...</div>
+  <div class="timer" id="timer"></div>
+</div>
+<div class="modal" id="modal"><div class="card"><div>🎉 Tabriklaymiz!</div><div class="big" id="win">+0</div><div>so‘m balansingizga qo‘shildi</div><button class="btn" id="ok">Zo‘r!</button></div></div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor('#1a1446'); tg.setBackgroundColor('#1a1446'); } catch (e) {} }
+const initData = tg ? tg.initData : '';
+const COLORS = ['#f4b92f', '#3b82d6', '#e8456b', '#2fbf71', '#ff7a45', '#8e54e9', '#16a6b8', '#d6489a'];
+const $ = id => document.getElementById(id);
+const fmt = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+const MONTHS = ['yanvar','fevral','mart','aprel','may','iyun','iyul','avgust','sentabr','oktabr','noyabr','dekabr'];
+const DAYS = ['Yakshanba','Dushanba','Seshanba','Chorshanba','Payshanba','Juma','Shanba'];
+let PRIZES = [], rot = 0, busy = false, nextAt = 0, tick = null;
+const d0 = new Date(); $('date').textContent = DAYS[d0.getDay()] + ', ' + d0.getDate() + ' ' + MONTHS[d0.getMonth()];
+
+function drawWheel() {
+  const c = $('wheel'), S = (c.width = c.height = 760), x = c.getContext('2d'), r = S / 2, n = PRIZES.length, seg = Math.PI * 2 / n;
+  x.clearRect(0, 0, S, S);
+  for (let i = 0; i < n; i++) {
+    const a0 = i * seg - Math.PI / 2;
+    x.beginPath(); x.moveTo(r, r); x.arc(r, r, r - 2, a0, a0 + seg); x.closePath();
+    x.fillStyle = COLORS[i % COLORS.length]; x.fill();
+    x.strokeStyle = 'rgba(255,255,255,.55)'; x.lineWidth = 4; x.stroke();
+    x.save(); x.translate(r, r); x.rotate(a0 + seg / 2); x.textAlign = 'right'; x.fillStyle = '#fff';
+    x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 6;
+    x.font = '900 78px -apple-system,Segoe UI,Roboto,Arial,sans-serif'; x.fillText(PRIZES[i], r * 0.86, 22);
+    x.font = '800 24px -apple-system,Segoe UI,Roboto,Arial,sans-serif'; x.fillText("SO'M", r * 0.86, 56);
+    x.restore();
+  }
+  for (let i = 0; i < 24; i++) {
+    const a = i * Math.PI * 2 / 24; x.beginPath(); x.arc(r + Math.cos(a) * (r - 16), r + Math.sin(a) * (r - 16), 6, 0, 7);
+    x.fillStyle = '#fff3c4'; x.shadowColor = '#ffd75e'; x.shadowBlur = 10; x.fill();
+  }
+}
+async function api(path) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initData }) });
+  return res.json();
+}
+function setBal(v) { $('bal').textContent = fmt(v) + " so'm"; }
+function pad(n) { return String(n).padStart(2, '0'); }
+function applyCooldown(wait) {
+  clearInterval(tick);
+  if (wait > 0) {
+    nextAt = Date.now() + wait * 1000; $('hub').disabled = true; $('info').textContent = 'Keyingi bonus:';
+    const run = () => {
+      const left = Math.max(0, Math.round((nextAt - Date.now()) / 1000));
+      $('timer').textContent = pad(Math.floor(left / 3600)) + ':' + pad(Math.floor(left % 3600 / 60)) + ':' + pad(left % 60);
+      if (left <= 0) { clearInterval(tick); load(); }
+    };
+    run(); tick = setInterval(run, 1000);
+  } else { $('timer').textContent = ''; $('hub').disabled = false; $('info').textContent = 'Baraban tayyor! BOSING tugmasini bosing 🎁'; }
+}
+async function load() {
+  try {
+    const d = await api('/api/wheel/state');
+    if (!d.ok) { $('info').textContent = d.error || 'Xatolik. Botdan qayta oching.'; return; }
+    PRIZES = d.prizes; drawWheel(); setBal(d.balance); applyCooldown(d.wait);
+  } catch (e) { $('info').textContent = "Ulanishda xatolik. Qayta oching."; }
+}
+async function spin() {
+  if (busy) return; busy = true; $('hub').disabled = true;
+  let d;
+  try { d = await api('/api/wheel/spin'); } catch (e) { busy = false; $('hub').disabled = false; $('info').textContent = 'Ulanishda xatolik'; return; }
+  if (!d.ok) { busy = false; if (d.wait) applyCooldown(d.wait); else { $('info').textContent = d.error || 'Xatolik'; $('hub').disabled = false; } return; }
+  const segDeg = 360 / PRIZES.length, cur = ((rot % 360) + 360) % 360;
+  const target = (360 - (d.index + 0.5) * segDeg + (Math.random() - 0.5) * segDeg * 0.6 + 720) % 360;
+  rot += 360 * 6 + ((target - cur) + 360) % 360;
+  $('wheel').style.transform = 'rotate(' + rot + 'deg)';
+  if (tg && tg.HapticFeedback) try { tg.HapticFeedback.impactOccurred('medium'); } catch (e) {}
+  setTimeout(() => {
+    $('win').textContent = '+' + fmt(d.prize); $('modal').classList.add('on'); setBal(d.balance); applyCooldown(d.next_in); busy = false;
+    if (tg && tg.HapticFeedback) try { tg.HapticFeedback.notificationOccurred('success'); } catch (e) {}
+  }, 5400);
+}
+$('hub').addEventListener('click', spin);
+$('ok').addEventListener('click', () => $('modal').classList.remove('on'));
+load();
+</script></body></html>"""
+
+
+def _json(data: dict, status: int = 200) -> "web.Response":
+    return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+
+
+async def _wheel_user(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    u = verify_init_data(str(data.get("initData", "")) if isinstance(data, dict) else "")
+    if u:
+        ensure_user(int(u["id"]), u.get("username") or "", " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x))
+    return u
+
+
+async def web_health(request):
+    return web.Response(text="OK")
+
+
+async def web_wheel_page(request):
+    return web.Response(text=WHEEL_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def api_wheel_state(request):
+    u = await _wheel_user(request)
+    if not u:
+        return _json({"ok": False, "error": "Bu sahifani Telegram bot ichidan oching."}, 401)
+    uid = int(u["id"])
+    return _json({"ok": True, "prizes": [p for p, _ in WHEEL_PRIZES], "balance": get_balance(uid), "wait": bonus_wait(uid)})
+
+
+async def api_wheel_spin(request):
+    u = await _wheel_user(request)
+    if not u:
+        return _json({"ok": False, "error": "Bu sahifani Telegram bot ichidan oching."}, 401)
+    ok, prize, idx, secs, bal = bonus_claim(int(u["id"]))
     if not ok:
-        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
-        return
-    await callback.message.answer("🎲 Siz tashlaysiz...")
-    mine = await callback.message.answer_dice(emoji="🎲")
-    await callback.message.answer("🎲 Endi men tashlayman...")
-    theirs = await callback.message.answer_dice(emoji="🎲")
-    await asyncio.sleep(4)
-    a, b = mine.dice.value, theirs.dice.value
-    result = "🤝 Durang!" if a == b else ("🏆 Siz yutdingiz!" if a > b else "😎 Men yutdim!")
-    bonus = game_reward_text(callback.from_user.id) if a > b else ""
-    await callback.message.answer(
-        f"Siz: <b>{a}</b>  |  Men: <b>{b}</b>\n\n<b>{result}</b>{bonus}\n{plays_line(left)}",
-        reply_markup=games_back_kb("dice"),
+        return _json({"ok": False, "wait": secs, "balance": bal})
+    return _json({"ok": True, "index": idx, "prize": prize, "balance": bal, "next_in": secs})
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", web_health)
+    app.router.add_get("/wheel", web_wheel_page)
+    app.router.add_post("/api/wheel/state", api_wheel_state)
+    app.router.add_post("/api/wheel/spin", api_wheel_spin)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", WEB_PORT).start()
+    logging.info("🌐 Veb-server ishga tushdi (port %s). Mini ilova manzili: %s", WEB_PORT, WEBAPP_URL or "SOZLANMAGAN (baraban chatda aylanadi)")
+    return runner
+
+
+# ---------- admin ----------
+@dp.message(Command("resetbonus"), F.from_user.id == ADMIN_ID)
+async def admin_reset_bonus(message: types.Message, command: CommandObject):
+    """/resetbonus <user_id>  -> o'sha foydalanuvchi bonusini qayta aylantira oladi (sinash uchun). /resetbonus all -> hammasi."""
+    arg = (command.args or "").strip()
+    with conn:
+        if arg == "all":
+            conn.execute("UPDATE daily_bonus SET last_spin=0")
+            await message.answer("✅ Hammaning kunlik bonusi yangilandi.")
+        elif arg.isdigit():
+            conn.execute("UPDATE daily_bonus SET last_spin=0 WHERE user_id=?", (int(arg),))
+            await message.answer(f"✅ {arg} uchun kunlik bonus yangilandi.")
+        else:
+            await message.answer("Foydalanish: <code>/resetbonus 123456789</code> yoki <code>/resetbonus all</code>")
+
+
+@dp.message(Command("bonusstat"), F.from_user.id == ADMIN_ID)
+async def admin_bonus_stat(message: types.Message):
+    row = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(spins),0) s, COALESCE(SUM(total_won),0) w FROM daily_bonus").fetchone()
+    today = conn.execute("SELECT COUNT(*) FROM daily_bonus WHERE last_spin >= ?", (int(time.time()) - 86400,)).fetchone()[0]
+    ev = sum(p * w for p, w in WHEEL_PRIZES) / sum(w for _, w in WHEEL_PRIZES)
+    await message.answer(
+        "🎡 <b>Kunlik bonus statistikasi</b>\n"
+        f"👥 Ishtirokchilar: {row['c']}\n🔁 Jami aylantirish: {row['s']}\n💸 Jami berilgan: {fmt(row['w'])} so‘m\n"
+        f"📅 Oxirgi 24 soatda: {today} kishi\n📐 O‘rtacha yutuq (nazariy): {ev:.1f} so‘m\n"
+        f"🌐 Mini ilova: {WEBAPP_URL or 'sozlanmagan (chatda aylanadi)'}"
     )
-
-
-# --- Tanga ---
-@dp.callback_query(F.data == "g:coin")
-async def game_coin(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.answer("🪙 <b>Tanga tashlash</b>\nQaysi tomon tushadi? 👇", reply_markup=coin_keyboard())
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("coin:"))
-async def game_coin_play(callback: types.CallbackQuery):
-    pick = callback.data.split(":", 1)[1]
-    ok, left, wait = consume_play(callback.from_user.id, "coin")
-    if not ok:
-        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
-        await callback.answer()
-        return
-    fall = random.choice(["h", "t"])
-    names = {"h": "🦅 Gerb", "t": "🔢 Raqam"}
-    result = "🏆 To‘g‘ri topdingiz!" if pick == fall else "😔 Topolmadingiz!"
-    bonus = game_reward_text(callback.from_user.id) if pick == fall else ""
-    kb = coin_keyboard() if (left > 0 or not GAME_PLAY_LIMIT) else games_back_kb()
-    await callback.message.answer(f"Tushdi: <b>{names[fall]}</b>\n\n<b>{result}</b>{bonus}\n{plays_line(left)}", reply_markup=kb)
-    await callback.answer()
-
-
-# --- Matematik viktorina ---
-def make_math():
-    op = random.choice(["+", "-", "*"])
-    if op == "*":
-        a, b = random.randint(2, 12), random.randint(2, 12)
-        ans = a * b
-    else:
-        a, b = random.randint(10, 99), random.randint(10, 99)
-        if op == "-" and b > a:
-            a, b = b, a
-        ans = a + b if op == "+" else a - b
-    sign = "×" if op == "*" else op
-    return f"{a} {sign} {b}", ans
-
-
-@dp.callback_query(F.data == "g:math")
-async def game_math_start(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    ok, left, wait = consume_play(callback.from_user.id, "math")
-    if not ok:
-        await callback.message.answer(game_limit_text(wait), reply_markup=games_back_kb())
-        await callback.answer()
-        return
-    q, ans = make_math()
-    await state.set_state(BotStates.game_math)
-    await state.update_data(answer=ans, score=0)
-    await callback.message.answer(
-        f"🧠 <b>Matematik viktorina</b>\nHar bir savol — 1 imkoniyat. Xato qilsangiz, o‘yin tugaydi!{plays_line(left)}\n\n❓ <b>{q} = ?</b>"
-    )
-    await callback.answer()
-
-
-@dp.message(BotStates.game_math)
-async def game_math_process(message: types.Message, state: FSMContext):
-    text = (message.text or "").strip()
-    if not text.lstrip("-").isdigit():
-        await message.answer("⚠️ Javobni raqam bilan yozing.")
-        return
-    data = await state.get_data()
-    if int(text) == data["answer"]:
-        score = data["score"] + 1
-        bonus = game_reward_text(message.from_user.id)
-        ok, left, wait = consume_play(message.from_user.id, "math")
-        if not ok:
-            await state.clear()
-            await message.answer(
-                f"✅ To‘g‘ri! Ball: {score}{bonus}\n\n{game_limit_text(wait)}\n🏁 Natija: <b>{score}</b> ball",
-                reply_markup=games_back_kb(),
-            )
-            return
-        q, ans = make_math()
-        await state.update_data(answer=ans, score=score)
-        await message.answer(f"✅ To‘g‘ri! Ball: {score}{bonus}\n{plays_line(left)}\n\n❓ <b>{q} = ?</b>")
-    else:
-        await state.clear()
-        await message.answer(
-            f"❌ Noto‘g‘ri. To‘g‘ri javob: <b>{data['answer']}</b>\n🏁 Natija: <b>{data['score']}</b> ball",
-            reply_markup=games_back_kb("math"),
-        )
 
 
 # ===================== ADMIN =====================
@@ -6342,12 +6385,17 @@ async def unknown_text(message: types.Message, state: FSMContext):
 
 async def main():
     global http_session
+    web_runner = None
     if ADMIN_ID:
         ensure_user(ADMIN_ID, "", "Admin")
     try:
         me = await bot.get_me()
         logging.info("✅ Bot ulandi: @%s — xabarlarni kutyapman...", me.username)
         await setup_bot_profile()
+        try:
+            web_runner = await start_web_server()
+        except OSError:
+            logging.exception("Veb-server ishga tushmadi (port band bo'lishi mumkin)")
         if SMM_AUTO and SMM_API_URL and SMM_API_KEY:
             asyncio.create_task(smm_status_worker())
             asyncio.create_task(smm_services_worker())
@@ -6374,6 +6422,8 @@ async def main():
     except Exception:
         logging.exception("❌ Bot ishga tushmadi.")
     finally:
+        if web_runner is not None:
+            await web_runner.cleanup()
         if http_session and not http_session.closed:
             await http_session.close()
         conn.close()
