@@ -2047,6 +2047,7 @@ conn.commit()
 _IG_RESERVED = {"stories", "p", "reel", "reels", "explore", "accounts", "tv", "direct", "about", "developer", "legal"}
 _MEDIA_HINT = (".mp4", ".jpg", ".jpeg", ".png", ".webp", "cdninstagram", "fbcdn", "scontent")
 _story_last_alert = 0.0
+_STORY_LAST_ERR = ""   # oxirgi API xatosining sababi (admin ko'rishi uchun)
 
 
 def parse_ig_username(text: str):
@@ -2138,6 +2139,7 @@ async def _story_request(value: str):
 
 async def fetch_public_stories(username: str):
     """(items, error) qaytaradi. error: None | 'not_configured' | 'service' | 'private'."""
+    global _STORY_LAST_ERR
     if not STORY_API_URL or not STORY_API_KEY:
         return None, "not_configured"
     # Nuqtali nomlar (masalan school.11.b) ba'zan havola deb tushuniladi: avval to'liq havola bilan, keyin oddiy nom bilan sinaymiz
@@ -2145,11 +2147,13 @@ async def fetch_public_stories(username: str):
     for value in attempts:
         try:
             status, data = await _story_request(value)
-        except Exception:
+        except Exception as e:
             logging.exception("Hikoya API so'rovi bajarilmadi")
+            _STORY_LAST_ERR = f"{type(e).__name__}: {e}"
             return None, "service"
         if status in (401, 402, 403, 429) or status >= 500:
             logging.error("Hikoya API xatosi: HTTP %s %s", status, str(data)[:300])
+            _STORY_LAST_ERR = f"HTTP {status}: {str(data)[:250]}"
             return None, "service"
         if status == 404:
             logging.info("Hikoya API 404 (%s): %s", value, str(data)[:300])
@@ -2242,11 +2246,14 @@ async def story_process(message: types.Message, state: FSMContext):
     if err == "service":
         with conn:  # xizmat xatosida foydalanuvchi limitidan ayirmaymiz
             conn.execute("DELETE FROM story_requests WHERE id=?", (req_id,))
-        await message.answer("⚠️ Xizmat vaqtincha ishlamayapti. Birozdan keyin urinib ko‘ring.")
+        _why = f"\n\n🛠 <b>Sabab (faqat admin):</b>\n<code>{html.escape(_STORY_LAST_ERR[:300])}</code>" if uid == ADMIN_ID and _STORY_LAST_ERR else ""
+        await message.answer("⚠️ Xizmat vaqtincha ishlamayapti. Birozdan keyin urinib ko‘ring." + _why)
         import time as _t
         if ADMIN_ID and _t.time() - _story_last_alert > 3600:
             _story_last_alert = _t.time()
-            await notify_channel("", "⚠️ «Ko‘rinmas hikoya» API xato qaytardi (kalit, limit yoki URL ni tekshiring). Batafsil logda.")
+            await notify_channel("", "⚠️ «Ko‘rinmas hikoya» API xato qaytardi.\n"
+                                     f"Sabab: <code>{html.escape(_STORY_LAST_ERR[:300])}</code>\n"
+                                     "(kalit, limit yoki URL ni tekshiring)")
         return
     if err == "private" or items is None:
         await message.answer("🔒 Akkaunt topilmadi yoki yopiq. Faqat ochiq akkauntlar ishlaydi.")
