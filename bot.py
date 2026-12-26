@@ -682,6 +682,9 @@ class BotStates(StatesGroup):
     donat_pid = State()
     donat_zone = State()
     gift_peer = State()
+    dn_player = State()
+    dn_server = State()
+    dn_search = State()
     gift_note = State()
     post_url = State()
     post_count = State()
@@ -2527,6 +2530,9 @@ async def api_purchase(action: str, idem: str, user_id: int, **params):
             return "ok", res.get("result") or {}
         code = res.get("error_code")
         desc = str(res.get("description") or res.get("error") or "")
+        err = str(res.get("error") or "")
+        if err in _UZ_SAFE_FAIL:      # v5: pul yechilmagan yoki qaytarilgan aniq xatolar
+            return "fail", (code, desc, err)
         if code == 409:
             low = desc.lower()
             if "status=success" in low or "status=completed" in low:
@@ -2580,7 +2586,11 @@ async def _finish_api_order(callback, user, order_id: int, price: int, kind: str
         await callback.answer("Buyurtma qabul qilindi")
         return
     if kind == "fail":
-        code, desc = info
+        code, desc = info[0], info[1]
+        err = info[2] if len(info) > 2 else ""
+        if err == "PRICE_CHANGED":    # katalogni yangilab olamiz
+            _UZ_GAME.clear()
+            _UZ["games"]["ts"] = _UZ["cards"]["ts"] = 0.0
         with conn:
             conn.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, user.id))
             conn.execute("UPDATE orders SET status='failed' WHERE id=?", (order_id,))
@@ -2588,7 +2598,7 @@ async def _finish_api_order(callback, user, order_id: int, price: int, kind: str
             await notify_channel("", f"⚠️ <b>Provayder xatosi {code}</b> ({html.escape(title)} № {order_id})\n"
                                      f"<code>{html.escape(desc[:200])}</code>\n"
                                      + ("API kalit noto‘g‘ri." if code == 401 else "Provayder balansi yetarli emas — to‘ldiring!"))
-        reason = {400: "Ma’lumotlar noto‘g‘ri (username yoki ID). Tekshirib qayta urinib ko‘ring.",
+        reason = _UZ_ERR_TEXT.get(err) or {400: "Ma’lumotlar noto‘g‘ri (username yoki ID). Tekshirib qayta urinib ko‘ring.",
                   429: "Hozir buyurtmalar ko‘p. 1 daqiqadan keyin urinib ko‘ring.",
                   502: "Provayder xatosi."}.get(code, "Xizmat vaqtincha mavjud emas.")
         await callback.message.edit_text(f"⚠️ Buyurtma bajarilmadi. {reason}\n💰 Pul balansingizga qaytarildi.")
@@ -3656,22 +3666,7 @@ async def donat_home_cb(callback: types.CallbackQuery, state: FSMContext):
 
 
 async def _donat_games_screen(message: types.Message, user_id: int):
-    items = await donat_catalog()
-    if not items:
-        extra = f"\n\n<b>Admin uchun sabab:</b>\n<code>{html.escape(str(_DONAT_CACHE.get('err', ''))[:400])}</code>" if user_id == ADMIN_ID else ""
-        await message.answer("⚠️ Donat ro‘yxatini hozir olib bo‘lmadi. Birozdan keyin urinib ko‘ring." + extra)
-        return
-    games = []
-    for it in items:
-        if it["game"] not in games:
-            games.append(it["game"])
-    rows = [[IB(text=_donat_game_title(g), callback_data=f"dn_g:{g}")] for g in games]
-    rows.append([IB(text="⬅️ Donat menyusi", callback_data="dn_home")])
-    await message.answer(
-        "🎮 <b>O‘yin donati</b>\n━━━━━━━━━━━━━━━\nQaysi o‘yin uchun to‘ldiramiz? 👇\n"
-        "⚡ UC / almaz o‘yin ID ingizga to‘g‘ridan-to‘g‘ri tushadi.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    await dn_games_screen(message, user_id, "a", 0)
 
 
 @dp.callback_query(F.data == "dn_games")
@@ -3830,7 +3825,17 @@ async def _donat_apply_status(r, info: dict):
             key = r["service_key"] or ""
             hint = ("Sovg‘a qabul qiluvchiga yetib bordi 🎁" if key.startswith("donat_gift_")
                     else "Postingizni tekshiring ⭐" if key == "donat_pstars" else "O‘yinni tekshiring 🎮")
-            await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi!</b>\n{html.escape(r['service_name'])}\n{hint}")
+            if key.startswith("donat_card_"):
+                codes = info.get("codes") or []
+                howto, redeem = _card_howto(key[len("donat_card_"):])
+                if codes:
+                    await deliver_codes(uid, oid, r["service_name"], codes, str(info.get("redeem_url") or redeem), howto)
+                else:
+                    await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi.</b> Kod hali ko‘rinmadi, tez orada «🔑 Kodlarim» da chiqadi. "
+                                                "Chiqmasa, admin bilan bog‘laning.")
+                    await notify_channel("", f"⚠️ Karta buyurtmasi № {oid}: provayder 'completed' dedi, lekin kod kelmadi.")
+            else:
+                await bot.send_message(uid, f"✅ <b>Buyurtma #{oid} bajarildi!</b>\n{html.escape(r['service_name'])}\n{hint}")
     elif st in ("failed", "refunded"):
         with conn:
             cur = conn.execute("UPDATE orders SET status='failed' WHERE id=? AND status='processing'", (oid,))
@@ -3859,6 +3864,797 @@ async def donat_status_worker():
         except Exception:
             logging.exception("Donat holat kuzatuvchisi xatosi")
         await asyncio.sleep(45)
+
+
+# ===================== DONAT v5: 200+ o'yin, gift kartalar, sevimlilar, qidiruv, xaridlarim, kodlarim =====================
+DN_PAGE = 10          # bir sahifada nechta o'yin/karta
+DN_PROD_PAGE = 8      # bir sahifada nechta mahsulot
+DN_TTL = 600          # katalog keshi (soniya): provayder 5-10 daqiqada bir yangilashni tavsiya qiladi
+HOT_WORDS = ("pubg", "mobile legends", "free fire", "roblox", "genshin")   # «Ommabop» uchun boshlang'ich ustuvorlik
+_BANNER_DIR = os.path.dirname(os.path.abspath(__file__))
+BANNER_GAMES = os.path.join(_BANNER_DIR, "banner_donat.jpg")    # ixtiyoriy: shu nomli rasm bo'lsa, ekran tepasida chiqadi
+BANNER_CARDS = os.path.join(_BANNER_DIR, "banner_cards.jpg")
+
+conn.execute("CREATE TABLE IF NOT EXISTS donat_fav (user_id INTEGER NOT NULL, grp TEXT NOT NULL, PRIMARY KEY (user_id, grp))")
+conn.execute("CREATE TABLE IF NOT EXISTS donat_stats (grp TEXT PRIMARY KEY, cnt INTEGER NOT NULL DEFAULT 0)")
+conn.execute("""CREATE TABLE IF NOT EXISTS gift_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    order_id INTEGER,
+    title TEXT,
+    code TEXT NOT NULL,
+    redeem_url TEXT,
+    created_at TEXT NOT NULL
+)""")
+conn.commit()
+
+# provayder bu xatolarda pulni yechmagan yoki qaytargan: bizning balansga ham qaytaramiz
+_UZ_SAFE_FAIL = {"PRICE_CHANGED", "GAME_NOT_FOUND", "PRODUCT_NOT_FOUND", "BAD_PLAYER", "PLAYER_NOT_FOUND", "SERVER_REQUIRED",
+                 "CHECK_UNAVAILABLE", "TEMPORARILY_UNAVAILABLE", "INSUFFICIENT_BALANCE", "USER_BLOCKED", "BAD_KEY", "ORDER_FAILED"}
+_UZ_ERR_TEXT = {
+    "PRICE_CHANGED": "Narx o‘zgargan. Katalog yangilandi, qaytadan tanlang.",
+    "PRODUCT_NOT_FOUND": "Bu mahsulot sotuvdan olingan. Ro‘yxatni yangilab qaytadan tanlang.",
+    "GAME_NOT_FOUND": "Bu o‘yin hozir sotuvda emas.",
+    "BAD_PLAYER": "Player ID noto‘g‘ri yozilgan.",
+    "PLAYER_NOT_FOUND": "Bunday o‘yinchi topilmadi. ID ni tekshiring.",
+    "SERVER_REQUIRED": "Server yoki Zone ID kerak.",
+    "CHECK_UNAVAILABLE": "ID ni hozir tekshirib bo‘lmadi. Birozdan keyin urinib ko‘ring.",
+    "TEMPORARILY_UNAVAILABLE": "Bu mahsulot vaqtincha mavjud emas.",
+    "ORDER_FAILED": "Buyurtma bajarilmadi.",
+}
+
+_UZ = {"games": {"ts": 0.0, "data": [], "err": ""}, "cards": {"ts": 0.0, "data": [], "err": ""}}
+_UZ_GAME: dict = {}
+
+
+async def uz_get(action: str, **params) -> dict:
+    session = await get_session()
+    q = {"action": action, "key": DONAT_API_KEY, **params}
+    async with session.get(DONAT_API_URL, params=q, headers=_DONAT_UA, timeout=aiohttp.ClientTimeout(total=40)) as resp:
+        text = await resp.text()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"JSON emas: {text[:150]}")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Kutilmagan javob: {text[:150]}")
+    return data
+
+
+async def _uz_list(key: str, action: str, force: bool, need: str) -> list:
+    c = _UZ[key]
+    if not force and c["data"] and _tm.time() - c["ts"] < DN_TTL:
+        return c["data"]
+    try:
+        res = await uz_get(action)
+    except Exception as e:
+        c["err"] = f"{type(e).__name__}: {e}"
+        logging.warning("%s katalogi olinmadi: %s", action, c["err"])
+        return c["data"]
+    if res.get("ok") and isinstance(res.get("result"), list):
+        items = [g for g in res["result"] if isinstance(g, dict) and g.get(need)]
+        if items:
+            c.update(ts=_tm.time(), data=items, err="")
+            return items
+    c["err"] = str(res)[:300]
+    logging.warning("%s katalogi bo'sh/xato: %s", action, c["err"])
+    return c["data"]
+
+
+async def uz_games(force: bool = False) -> list:
+    return await _uz_list("games", "games", force, "game")
+
+
+async def uz_cards(force: bool = False) -> list:
+    return await _uz_list("cards", "cards", force, "brand")
+
+
+async def uz_game(code: str, force: bool = False) -> dict:
+    c = _UZ_GAME.get(code)
+    if not force and c and _tm.time() - c["ts"] < DN_TTL:
+        return c["data"]
+    try:
+        res = await uz_get("game", game=code)
+    except Exception:
+        logging.warning("O'yin tafsiloti olinmadi: %s", code, exc_info=True)
+        return c["data"] if c else {}
+    if res.get("ok") and isinstance(res.get("result"), dict):
+        _UZ_GAME[code] = {"ts": _tm.time(), "data": res["result"]}
+        return res["result"]
+    return c["data"] if c else {}
+
+
+def uz_groups(games: list) -> dict:
+    """Bir o'yinning mintaqalarini (group) bitta nom ostida birlashtiradi. Tartib provayderdagidek."""
+    groups: dict = {}
+    for g in games:
+        name = str(g.get("group") or g.get("name") or g.get("game")).strip()
+        groups.setdefault(name, []).append(g)
+    return groups
+
+
+def gkey(name: str) -> str:
+    return hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+
+
+def _name_by_key(groups: dict, k: str):
+    return next((n for n in groups if gkey(n) == k), None)
+
+
+def user_favs(uid: int) -> set:
+    return {r[0] for r in conn.execute("SELECT grp FROM donat_fav WHERE user_id=?", (uid,))}
+
+
+def toggle_fav(uid: int, name: str) -> bool:
+    with conn:
+        if name in user_favs(uid):
+            conn.execute("DELETE FROM donat_fav WHERE user_id=? AND grp=?", (uid, name))
+            return False
+        conn.execute("INSERT OR IGNORE INTO donat_fav(user_id,grp) VALUES(?,?)", (uid, name))
+        return True
+
+
+def hot_names(groups: dict) -> list:
+    """Ommabop: avval bizda ko'p sotilganlar, keyin mashhur o'yinlar (PUBG, MLBB, Free Fire, Roblox, Genshin)."""
+    stats = {r[0]: r[1] for r in conn.execute("SELECT grp, cnt FROM donat_stats")}
+
+    def kw(n: str) -> int:
+        low = n.lower()
+        for i, w in enumerate(HOT_WORDS):
+            if w in low:
+                return i
+        return 99
+
+    cand = [n for n in groups if stats.get(n, 0) > 0 or kw(n) < 99]
+    cand.sort(key=lambda n: (-stats.get(n, 0), kw(n)))
+    return cand[:30]
+
+
+def _pager(prefix: str, page: int, pages: int) -> list:
+    if pages <= 1:
+        return []
+    row = []
+    row.append(IB(text="◀️ Oldingi", callback_data=f"{prefix}:{page - 1}") if page > 0 else IB(text="·", callback_data="dn_noop"))
+    row.append(IB(text=f"{page + 1} / {pages}", callback_data="dn_noop"))
+    row.append(IB(text="Keyingi ▶️", callback_data=f"{prefix}:{page + 1}") if page < pages - 1 else IB(text="·", callback_data="dn_noop"))
+    return row
+
+
+async def dn_show(target, text: str, kb, banner: str | None = None):
+    """CallbackQuery bo'lsa joriy xabarni tahrirlaydi, Message bo'lsa yangi xabar yuboradi (rasm bo'lsa, rasm bilan)."""
+    if isinstance(target, types.CallbackQuery):
+        msg = target.message
+        try:
+            if msg.photo:
+                await msg.edit_caption(caption=text[:1024], reply_markup=kb)
+            else:
+                await msg.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e).lower():
+                await msg.answer(text, reply_markup=kb)
+        return
+    if banner and os.path.exists(banner):
+        try:
+            await target.answer_photo(FSInputFile(banner), caption=text[:1024], reply_markup=kb)
+            return
+        except Exception:
+            logging.warning("Banner yuborilmadi: %s", banner, exc_info=True)
+    await target.answer(text, reply_markup=kb)
+
+
+def _admin_reason(uid: int, key: str) -> str:
+    if uid == ADMIN_ID and _UZ[key].get("err"):
+        return f"\n\n<b>Admin uchun sabab:</b>\n<code>{html.escape(str(_UZ[key]['err'])[:300])}</code>"
+    return ""
+
+
+# ---------- O'YINLAR RO'YXATI ----------
+async def dn_games_screen(target, uid: int, flt: str = "a", page: int = 0):
+    games = await uz_games()
+    if not games:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="⬅️ Donat menyusi", callback_data="dn_home")]])
+        await dn_show(target, "⚠️ O‘yinlar ro‘yxatini hozir olib bo‘lmadi. Birozdan keyin urinib ko‘ring." + _admin_reason(uid, "games"), kb)
+        return
+    groups = uz_groups(games)
+    favs = user_favs(uid)
+    if flt == "f":
+        names = [n for n in groups if n in favs]
+    elif flt == "h":
+        names = hot_names(groups)
+    else:
+        names = list(groups)
+    pages = max(1, (len(names) + DN_PAGE - 1) // DN_PAGE)
+    page = max(0, min(page, pages - 1))
+    hot = set(hot_names(groups)[:6])
+    rows = []
+    if flt != "p":
+        rows.append([IB(text="🎁 Gift kartalar", callback_data="dn_cards:0"), IB(text="🛍 Xaridlarim", callback_data="dn_my")])
+    for n in names[page * DN_PAGE:(page + 1) * DN_PAGE]:
+        if flt == "p":
+            rows.append([IB(text=("⭐ " if n in favs else "➕ ") + n[:50], callback_data=f"dn_fa:{gkey(n)}:{page}")])
+        else:
+            rows.append([IB(text=("🔥 " if n in hot else "") + n[:55], callback_data=f"dn_gp:{gkey(n)}")])
+    if pages > 1:
+        rows.append(_pager(f"dn_gm:{flt}", page, pages))
+    if flt == "p":
+        rows.append([IB(text="✅ Tayyor", callback_data="dn_gm:f:0")])
+    else:
+        rows.append([IB(text=("✓ " if flt == "a" else "") + "📋 Hammasi", callback_data="dn_gm:a:0"),
+                     IB(text=("✓ " if flt == "f" else "") + "⭐ Sevimli", callback_data="dn_gm:f:0"),
+                     IB(text=("✓ " if flt == "h" else "") + "🔥 Ommabop", callback_data="dn_gm:h:0")])
+        if flt == "f":
+            rows.append([IB(text="➕ Sevimli o‘yin qo‘shish", callback_data="dn_gm:p:0")])
+        rows.append([IB(text="🔍 Nomi orqali qidirish", callback_data="dn_srch:g")])
+        rows.append([IB(text="⬅️ Orqaga", callback_data="dn_home")])
+    if flt == "p":
+        head = "➕ <b>Sevimli o‘yin qo‘shish</b>\n\nO‘yin ustiga bosing: ⭐ qo‘shiladi yoki olib tashlanadi."
+    else:
+        head = ("🎮 <b>O‘yinlarga Donat</b>\n\n⚡ To‘g‘ridan-to‘g‘ri o‘yindagi hisobingizga tushadi\n"
+                "💸 Amalga oshmasa, pul avtomatik qaytadi\n\nO‘yin tanlang 👇")
+        if flt == "f" and not names:
+            head += "\n\n⭐ Sevimli o‘yinlar hali yo‘q. «➕ Sevimli o‘yin qo‘shish» tugmasini bosing."
+        if flt == "h" and not names:
+            head += "\n\n🔥 Hozircha ommabop o‘yinlar yo‘q."
+    await dn_show(target, head, InlineKeyboardMarkup(inline_keyboard=[r for r in rows if r]), BANNER_GAMES)
+
+
+@dp.callback_query(F.data.startswith("dn_gm:"))
+async def dn_gm_cb(callback: types.CallbackQuery, state: FSMContext):
+    _, flt, page = callback.data.split(":")
+    await state.clear()
+    await dn_games_screen(callback, callback.from_user.id, flt if flt in ("a", "f", "h", "p") else "a", int(page))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_fa:"))
+async def dn_fav_pick_cb(callback: types.CallbackQuery):
+    _, k, page = callback.data.split(":")
+    games = await uz_games()
+    name = _name_by_key(uz_groups(games), k)
+    if name:
+        on = toggle_fav(callback.from_user.id, name)
+        await callback.answer("⭐ Sevimlilarga qo‘shildi" if on else "Sevimlilardan olib tashlandi")
+    else:
+        await callback.answer()
+    await dn_games_screen(callback, callback.from_user.id, "p", int(page))
+
+
+# ---------- O'YIN / MINTAQA ----------
+async def dn_group_screen(target, uid: int, k: str):
+    games = await uz_games()
+    groups = uz_groups(games)
+    name = _name_by_key(groups, k)
+    if not name:
+        await dn_games_screen(target, uid, "a", 0)
+        return
+    regs = groups[name]
+    if len(regs) == 1:
+        await dn_game_screen(target, uid, regs[0]["game"], 0)
+        return
+    fav = name in user_favs(uid)
+    rows = [[IB(text=str(g.get("region") or g.get("name") or g["game"])[:55], callback_data=f"dn_gd:{g['game']}:0")] for g in regs]
+    rows.append([IB(text=("❌ Sevimlilardan olib tashlash" if fav else "⭐ Sevimlilarga qo‘shish"), callback_data=f"dn_fav:{k}:-")])
+    rows.append([IB(text="⬅️ Orqaga", callback_data="dn_gm:a:0")])
+    note = str(regs[0].get("note") or "")
+    await dn_show(target, f"🎮 <b>{html.escape(name)}</b>\n\n🌍 Mintaqani tanlang 👇" + (f"\n\n⚠️ {html.escape(note)}" if note else ""),
+                  InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("dn_gp:"))
+async def dn_gp_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await dn_group_screen(callback, callback.from_user.id, callback.data.split(":", 1)[1])
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_fav:"))
+async def dn_fav_toggle_cb(callback: types.CallbackQuery):
+    _, k, code = callback.data.split(":")
+    games = await uz_games()
+    groups = uz_groups(games)
+    name = _name_by_key(groups, k)
+    if name:
+        on = toggle_fav(callback.from_user.id, name)
+        await callback.answer("⭐ Sevimlilarga qo‘shildi" if on else "Sevimlilardan olib tashlandi")
+    else:
+        await callback.answer()
+    if code == "-":
+        await dn_group_screen(callback, callback.from_user.id, k)
+    else:
+        await dn_game_screen(callback, callback.from_user.id, code, 0)
+
+
+async def dn_game_screen(target, uid: int, code: str, page: int = 0):
+    games = await uz_games()
+    info = next((g for g in games if g.get("game") == code), {})
+    det = await uz_game(code)
+    prods = sorted([p for p in (det.get("products") or []) if isinstance(p, dict) and p.get("product_sid") and p.get("price_uzs")],
+                   key=lambda p: int(float(p["price_uzs"])))
+    groups = uz_groups(games)
+    grp = str(info.get("group") or info.get("name") or det.get("name") or code)
+    k = gkey(grp)
+    multi = len(groups.get(grp, [])) > 1
+    back = f"dn_gp:{k}" if multi else "dn_gm:a:0"
+    if not prods:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="⬅️ Orqaga", callback_data=back)]])
+        await dn_show(target, "⚠️ Bu o‘yin mahsulotlari hozir mavjud emas. Birozdan keyin urinib ko‘ring.", kb)
+        return
+    pages = max(1, (len(prods) + DN_PROD_PAGE - 1) // DN_PROD_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = []
+    for p in prods[page * DN_PROD_PAGE:(page + 1) * DN_PROD_PAGE]:
+        price = donat_sell_price(int(float(p["price_uzs"])))
+        rows.append([IB(text=f"{str(p.get('name'))[:40]} — {fmt(price)} so‘m", callback_data=f"dn_pr:{code}:{p['product_sid']}")])
+    if pages > 1:
+        rows.append(_pager(f"dn_gd:{code}", page, pages))
+    fav = grp in user_favs(uid)
+    rows.append([IB(text=("❌ Sevimlilardan olib tashlash" if fav else "⭐ Sevimlilarga qo‘shish"), callback_data=f"dn_fav:{k}:{code}")])
+    rows.append([IB(text="⬅️ Orqaga", callback_data=back)])
+    title = str(det.get("name") or info.get("name") or grp)
+    note = str(info.get("note") or "")
+    text = f"🎮 <b>{html.escape(title)}</b>\n\nMahsulotni tanlang 👇" + (f"\n\n⚠️ {html.escape(note)}" if note else "")
+    await dn_show(target, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("dn_gd:"))
+async def dn_gd_cb(callback: types.CallbackQuery, state: FSMContext):
+    _, code, page = callback.data.split(":")
+    await state.clear()
+    await dn_game_screen(callback, callback.from_user.id, code, int(page))
+    await callback.answer()
+
+
+# ---------- MAHSULOT TANLANDI: ID -> server -> tekshiruv -> tasdiq ----------
+@dp.callback_query(F.data.startswith("dn_pr:"))
+async def dn_product_pick(callback: types.CallbackQuery, state: FSMContext):
+    _, code, sid = callback.data.split(":", 2)
+    games = await uz_games()
+    info = next((g for g in games if g.get("game") == code), {})
+    det = await uz_game(code)
+    prod = next((p for p in (det.get("products") or []) if p.get("product_sid") == sid), None)
+    if not prod:
+        await callback.answer("Mahsulot topilmadi, ro‘yxat yangilandi", show_alert=True)
+        await dn_game_screen(callback, callback.from_user.id, code, 0)
+        return
+    cost = int(float(prod["price_uzs"]))
+    servers = [{"id": str(x.get("id")), "name": str(x.get("name") or x.get("id"))} for x in (det.get("servers") or []) if isinstance(x, dict)]
+    await state.clear()
+    await state.update_data(
+        dg_code=code, dg_name=str(det.get("name") or info.get("name") or code), dg_grp=str(info.get("group") or info.get("name") or code),
+        dg_sid=sid, dg_pname=str(prod.get("name")), dg_cost=cost, dg_price=donat_sell_price(cost),
+        dg_ptype=str(info.get("player_id") or "number"), dg_smode=str(det.get("server") or info.get("server") or "none"),
+        dg_servers=servers, dg_check=bool(info.get("check_player")), dg_note=str(info.get("note") or ""),
+    )
+    await state.set_state(BotStates.dn_player)
+    ask = {"username": "O‘yindagi <b>username</b> ni yozing:", "text": "O‘yindagi <b>ID</b> ni yozing:"}.get(
+        str(info.get("player_id") or "number"), "O‘yindagi <b>ID raqamingizni</b> yozing (faqat raqam):")
+    await callback.message.answer(
+        f"🎮 <b>{html.escape(str(det.get('name') or code))}</b>\n📦 {html.escape(str(prod.get('name')))} — <b>{fmt(donat_sell_price(cost))} so‘m</b>\n\n"
+        f"🆔 {ask}" + (f"\n\n⚠️ {html.escape(str(info.get('note')))}" if info.get("note") else "")
+    )
+    await callback.answer()
+
+
+async def _dn_after_player(msg: types.Message, uid: int, state: FSMContext):
+    d = await state.get_data()
+    mode = d.get("dg_smode", "none")
+    if mode == "list" and d.get("dg_servers"):
+        rows = [[IB(text=sv["name"][:40], callback_data=f"dn_sv:{i}")] for i, sv in enumerate(d["dg_servers"][:40])]
+        await state.set_state(None)
+        await msg.answer("🌍 Serverni tanlang 👇", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+    if mode in ("list", "text"):
+        await state.set_state(BotStates.dn_server)
+        await msg.answer("🌍 <b>Server / Zone ID</b> ni yozing (masalan: 3423):")
+        return
+    await _dn_verify_and_confirm(msg, uid, state)
+
+
+@dp.message(BotStates.dn_player)
+async def dn_player_input(message: types.Message, state: FSMContext):
+    d = await state.get_data()
+    t = (message.text or "").strip()
+    ptype = d.get("dg_ptype", "number")
+    ok = ((t.isdigit() and 3 <= len(t) <= 20) if ptype == "number"
+          else bool(re.fullmatch(r"@?[A-Za-z0-9_.]{3,32}", t)) if ptype == "username" else 2 <= len(t) <= 64)
+    if not ok:
+        await message.answer("⚠️ ID noto‘g‘ri ko‘rinyapti. " + ("Faqat raqam yozing." if ptype == "number" else "Qaytadan yozing."))
+        return
+    await state.update_data(dg_pid=t.lstrip("@") if ptype == "username" else t, dg_server="", dg_server_name="")
+    await _dn_after_player(message, message.from_user.id, state)
+
+
+@dp.message(BotStates.dn_server)
+async def dn_server_input(message: types.Message, state: FSMContext):
+    t = (message.text or "").strip()
+    if not 1 <= len(t) <= 32 or " " in t:
+        await message.answer("⚠️ Server / Zone ID noto‘g‘ri. Qaytadan yozing.")
+        return
+    await state.update_data(dg_server=t, dg_server_name=t)
+    await _dn_verify_and_confirm(message, message.from_user.id, state)
+
+
+@dp.callback_query(F.data.startswith("dn_sv:"))
+async def dn_server_pick(callback: types.CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    servers = d.get("dg_servers") or []
+    try:
+        sv = servers[int(callback.data.split(":", 1)[1])]
+    except (ValueError, IndexError):
+        await callback.answer("Qaytadan boshlang", show_alert=True)
+        return
+    await state.update_data(dg_server=sv["id"], dg_server_name=sv["name"])
+    await callback.answer()
+    await _dn_verify_and_confirm(callback.message, callback.from_user.id, state)
+
+
+async def _dn_verify_and_confirm(msg: types.Message, uid: int, state: FSMContext):
+    d = await state.get_data()
+    nick = ""
+    if d.get("dg_check"):
+        try:
+            res = await donat_api("check_player", game=d["dg_code"], player_id=d["dg_pid"], server_id=d.get("dg_server", ""))
+        except Exception:
+            res = None
+        if isinstance(res, dict):
+            if res.get("ok"):
+                r = res.get("result") or {}
+                if r.get("checked") and r.get("valid") is False:
+                    await state.set_state(BotStates.dn_player)
+                    await msg.answer("❌ Bunday o‘yinchi topilmadi. ID ni tekshirib, qaytadan yozing:")
+                    return
+                nick = str(r.get("player_name") or "")
+            elif res.get("error") in ("BAD_PLAYER", "PLAYER_NOT_FOUND"):
+                await state.set_state(BotStates.dn_player)
+                await msg.answer("❌ Bunday o‘yinchi topilmadi. ID ni tekshirib, qaytadan yozing:")
+                return
+            elif res.get("error") == "SERVER_REQUIRED":
+                await state.set_state(BotStates.dn_server)
+                await msg.answer("🌍 <b>Server / Zone ID</b> kerak. Yozing:")
+                return
+    await state.update_data(dg_nick=nick)
+    await state.set_state(None)
+    d = await state.get_data()
+    balance = get_balance(uid)
+    price = d["dg_price"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_dn2")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_dn")],
+    ])
+    await msg.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n━━━━━━━━━━━━━━━\n"
+        f"🎮 O‘yin: <b>{html.escape(d['dg_name'])}</b>\n📦 Mahsulot: <b>{html.escape(d['dg_pname'])}</b>\n"
+        f"🆔 ID: <code>{html.escape(str(d['dg_pid']))}</code>\n"
+        + (f"🌍 Server: {html.escape(str(d.get('dg_server_name') or d.get('dg_server')))}\n" if d.get("dg_server") else "")
+        + (f"👤 O‘yinchi: <b>{html.escape(nick)}</b>\n" if nick else "")
+        + "━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{fmt(price)} so‘m</b>\n"
+        f"💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= price else '⚠️ yetarli emas'}\n"
+        + (f"\n⚠️ {html.escape(d['dg_note'])}\n" if d.get("dg_note") else "")
+        + "━━━━━━━━━━━━━━━\n👇 Hammasi to‘g‘rimi? (Ma’lumot noto‘g‘ri bo‘lsa, buyurtmani bekor qiling.)",
+        reply_markup=kb,
+    )
+
+
+def _dn_stat(grp: str):
+    with conn:
+        conn.execute("INSERT INTO donat_stats(grp,cnt) VALUES(?,1) ON CONFLICT(grp) DO UPDATE SET cnt=cnt+1", (grp,))
+
+
+@dp.callback_query(F.data == "confirm_dn2")
+async def confirm_dn2(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    d = await state.get_data()
+    need = ("dg_code", "dg_sid", "dg_pid", "dg_price", "dg_cost")
+    if any(d.get(k) in (None, "") for k in need):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    price, cost = int(d["dg_price"]), int(d["dg_cost"])
+    await state.clear()   # ikki marta bosishdan himoya
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, f"donat_{d['dg_code']}", f"🎮 {d['dg_name']} — {d['dg_pname']}", 1, str(d["dg_pid"]), price, "processing",
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    _dn_stat(d.get("dg_grp") or d["dg_name"])
+    try:
+        await callback.message.edit_text("⏳ Buyurtma yuborilmoqda, biroz kuting...")
+    except TelegramBadRequest:
+        pass
+    params = {"game": d["dg_code"], "product_sid": d["dg_sid"], "player_id": str(d["dg_pid"]), "max_price": cost}
+    if d.get("dg_server"):
+        params["server_id"] = d["dg_server"]
+    kind, info = await api_purchase("donat", f"vx-dn-{order_id}", user.id, **params)
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="🎮", title="Donat buyurtma",
+        detail=(f"🎮 <b>O‘yin:</b> {html.escape(d['dg_name'])}\n📦 <b>Mahsulot:</b> {html.escape(d['dg_pname'])}\n"
+                f"🆔 <b>Player ID:</b> <code>{html.escape(str(d['dg_pid']))}</code>"
+                + (f" • Server: <code>{html.escape(str(d['dg_server']))}</code>" if d.get("dg_server") else "")
+                + (f"\n👤 <b>Nik:</b> {html.escape(str(d.get('dg_nick')))}" if d.get("dg_nick") else "") + "\n"),
+        sync=False, done_text=f"{d['dg_pname']} buyurtmasi qabul qilindi!",
+    )
+
+
+# ---------- XARIDLARIM / KODLARIM ----------
+_ST_ICON = {"done": "✅", "processing": "⏳", "failed": "↩️", "review": "🔎"}
+
+
+@dp.callback_query(F.data == "dn_my")
+async def dn_my_cb(callback: types.CallbackQuery):
+    rows = conn.execute("SELECT id, service_name, price, status FROM orders WHERE user_id=? AND service_key LIKE 'donat_%' "
+                        "ORDER BY id DESC LIMIT 15", (callback.from_user.id,)).fetchall()
+    if rows:
+        lines = [f"{_ST_ICON.get(r['status'], '•')} #{r['id']} • {html.escape(str(r['service_name']))} — {fmt(r['price'])} so‘m" for r in rows]
+        text = ("🛍 <b>Xaridlarim</b> (oxirgi 15 ta)\n━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+                + "\n\n✅ bajarildi • ⏳ jarayonda • ↩️ pul qaytarildi • 🔎 tekshirilmoqda")
+    else:
+        text = "🛍 <b>Xaridlarim</b>\n\nHali xarid yo‘q."
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔑 Kodlarim", callback_data="dn_codes:0")],
+                                               [IB(text="⬅️ Orqaga", callback_data="dn_gm:a:0")]])
+    await dn_show(callback, text, kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_codes:"))
+async def dn_codes_cb(callback: types.CallbackQuery):
+    page = max(0, int(callback.data.split(":", 1)[1]))
+    uid = callback.from_user.id
+    total = conn.execute("SELECT COUNT(*) FROM gift_codes WHERE user_id=?", (uid,)).fetchone()[0]
+    pages = max(1, (total + 4) // 5)
+    page = min(page, pages - 1)
+    rows = conn.execute("SELECT order_id, title, code, redeem_url FROM gift_codes WHERE user_id=? ORDER BY id DESC LIMIT 5 OFFSET ?",
+                        (uid, page * 5)).fetchall()
+    if rows:
+        text = "🔑 <b>Kodlarim</b>\n━━━━━━━━━━━━━━━\n" + "\n\n".join(
+            f"#{r['order_id']} • {html.escape(str(r['title']))}\n<code>{html.escape(str(r['code']))}</code>"
+            + (f"\n🔗 {html.escape(str(r['redeem_url']))}" if r["redeem_url"] else "") for r in rows)
+        text += "\n\n⚠️ Kodni hech kimga bermang."
+    else:
+        text = "🔑 <b>Kodlarim</b>\n\nHali kod yo‘q."
+    kbrows = [_pager("dn_codes", page, pages)] if pages > 1 else []
+    kbrows.append([IB(text="⬅️ Orqaga", callback_data="dn_cards:0")])
+    await dn_show(callback, text, InlineKeyboardMarkup(inline_keyboard=kbrows))
+    await callback.answer()
+
+
+async def deliver_codes(uid: int, order_id: int, title: str, codes: list, redeem_url: str = "", howto: list | None = None):
+    """Kodlarni bazaga saqlaydi va foydalanuvchiga yuboradi."""
+    now = datetime.now().isoformat(timespec="seconds")
+    with conn:
+        for c in codes:
+            conn.execute("INSERT INTO gift_codes(user_id,order_id,title,code,redeem_url,created_at) VALUES(?,?,?,?,?,?)",
+                         (uid, order_id, title, str(c), redeem_url, now))
+    text = (f"🔑 <b>{html.escape(title)}</b>\n\n" + "\n".join(f"<code>{html.escape(str(c))}</code>" for c in codes)
+            + (f"\n\n🔗 Faollashtirish: {html.escape(redeem_url)}" if redeem_url else ""))
+    if howto:
+        text += "\n\n📖 <b>Qanday ishlatiladi:</b>\n" + "\n".join(f"{i}. {html.escape(str(x))}" for i, x in enumerate(howto[:6], 1))
+    text += "\n\n⚠️ Kodni hech kimga bermang. Berilgan kod qaytarilmaydi. Keyin ham «🔑 Kodlarim» dan topasiz."
+    await bot.send_message(uid, text[:4000])
+
+
+# ---------- GIFT KARTALAR ----------
+def _find_card(brand: str):
+    return next((c for c in _UZ["cards"]["data"] if c.get("brand") == brand), None)
+
+
+def _card_regions(card: dict) -> list:
+    return [r for r in (card.get("regions") or []) if isinstance(r, dict) and r.get("products")]
+
+
+def _find_card_product(sid: str):
+    for c in _UZ["cards"]["data"]:
+        for r in _card_regions(c):
+            for p in r["products"]:
+                if p.get("product_sid") == sid:
+                    return c, r, p
+    return None
+
+
+def _card_howto(sid: str):
+    found = _find_card_product(sid)
+    if not found:
+        return [], ""
+    c = found[0]
+    return [str(x) for x in (c.get("how_to") or [])], str(c.get("redeem_url") or "")
+
+
+async def dn_cards_screen(target, uid: int, page: int = 0):
+    cards = await uz_cards()
+    if not cards:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="⬅️ Orqaga", callback_data="dn_gm:a:0")]])
+        await dn_show(target, "⚠️ Gift kartalar ro‘yxatini hozir olib bo‘lmadi. Birozdan keyin urinib ko‘ring." + _admin_reason(uid, "cards"), kb)
+        return
+    pages = max(1, (len(cards) + DN_PAGE - 1) // DN_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = [[IB(text=str(c.get("name") or c["brand"])[:55], callback_data=f"dn_cb:{c['brand']}")] for c in cards[page * DN_PAGE:(page + 1) * DN_PAGE]]
+    if pages > 1:
+        rows.append(_pager("dn_cards", page, pages))
+    rows.append([IB(text="🔍 Nomi orqali qidirish", callback_data="dn_srch:c")])
+    rows.append([IB(text="🔑 Kodlarim", callback_data="dn_codes:0"), IB(text="⬅️ Orqaga", callback_data="dn_gm:a:0")])
+    await dn_show(target, "🎁 <b>Gift kartalar</b>\n\n⚡ Kod odatda darhol shu yerga keladi\n💸 Kod berilmasa, pul avtomatik qaytadi\n\nKartani tanlang 👇",
+                  InlineKeyboardMarkup(inline_keyboard=rows), BANNER_CARDS)
+
+
+@dp.callback_query(F.data.startswith("dn_cards:"))
+async def dn_cards_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await dn_cards_screen(callback, callback.from_user.id, int(callback.data.split(":", 1)[1]))
+    await callback.answer()
+
+
+async def dn_brand_screen(target, brand: str):
+    card = _find_card(brand)
+    regs = _card_regions(card) if card else []
+    if not regs:
+        await dn_cards_screen(target, 0, 0)
+        return
+    if len(regs) == 1:
+        await dn_card_products(target, brand, 0)
+        return
+    rows = [[IB(text=str(r.get("region") or "Global")[:40], callback_data=f"dn_cr:{brand}:{i}")] for i, r in enumerate(regs)]
+    rows.append([IB(text="⬅️ Orqaga", callback_data="dn_cards:0")])
+    await dn_show(target, f"🎁 <b>{html.escape(str(card.get('name') or brand))}</b>\n\n🌍 Mintaqani tanlang.\n"
+                          "⚠️ Mintaqa akkauntingizga mos bo‘lishi shart: AQSH kartasi Turkiya akkauntiga mos kelmaydi.",
+                  InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def dn_card_products(target, brand: str, ri: int):
+    card = _find_card(brand)
+    regs = _card_regions(card) if card else []
+    if not regs or ri >= len(regs):
+        await dn_cards_screen(target, 0, 0)
+        return
+    reg = regs[ri]
+    prods = sorted([p for p in reg["products"] if p.get("product_sid") and p.get("price_uzs")], key=lambda p: int(float(p["price_uzs"])))
+    rows = [[IB(text=f"{str(p.get('name'))[:30]} — {fmt(donat_sell_price(int(float(p['price_uzs']))))} so‘m", callback_data=f"dn_cp:{p['product_sid']}")]
+            for p in prods[:40]]
+    rows.append([IB(text="⬅️ Orqaga", callback_data=(f"dn_cb:{brand}" if len(regs) > 1 else "dn_cards:0"))])
+    await dn_show(target, f"🎁 <b>{html.escape(str(card.get('name') or brand))}</b> • 🌍 {html.escape(str(reg.get('region') or 'Global'))}\n\n"
+                          "Nominalni tanlang 👇\n⚠️ Berilgan kod qaytarilmaydi. Mintaqani tekshiring.",
+                  InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("dn_cb:"))
+async def dn_cb_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await dn_brand_screen(callback, callback.data.split(":", 1)[1])
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_cr:"))
+async def dn_cr_cb(callback: types.CallbackQuery):
+    _, brand, ri = callback.data.split(":")
+    await dn_card_products(callback, brand, int(ri))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("dn_cp:"))
+async def dn_card_pick(callback: types.CallbackQuery, state: FSMContext):
+    sid = callback.data.split(":", 1)[1]
+    found = _find_card_product(sid)
+    if not found:
+        await callback.answer("Mahsulot topilmadi, ro‘yxat yangilandi", show_alert=True)
+        await dn_cards_screen(callback, callback.from_user.id, 0)
+        return
+    card, reg, prod = found
+    cost = int(float(prod["price_uzs"]))
+    price = donat_sell_price(cost)
+    await state.clear()
+    await state.update_data(dc_sid=sid, dc_brand=str(card.get("name") or card.get("brand")), dc_pname=str(prod.get("name")),
+                            dc_region=str(reg.get("region") or "Global"), dc_cost=cost, dc_price=price)
+    balance = get_balance(callback.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="✅ Tasdiqlash va to‘lash", callback_data="confirm_dncard")],
+        [IB(text="❌ Bekor qilish", callback_data="cancel_dn")],
+    ])
+    await callback.message.answer(
+        "📋 <b>BUYURTMANGIZNI TEKSHIRING</b>\n━━━━━━━━━━━━━━━\n"
+        f"🎁 Karta: <b>{html.escape(str(card.get('name') or card.get('brand')))}</b>\n📦 Nominal: <b>{html.escape(str(prod.get('name')))}</b>\n"
+        f"🌍 Mintaqa: <b>{html.escape(str(reg.get('region') or 'Global'))}</b>\n━━━━━━━━━━━━━━━\n"
+        f"💰 To‘lov: <b>{fmt(price)} so‘m</b>\n💳 Balansingiz: {fmt(balance)} so‘m {'✅' if balance >= price else '⚠️ yetarli emas'}\n"
+        "━━━━━━━━━━━━━━━\n⚠️ Mintaqa akkauntingizga mos bo‘lishi shart. <b>Berilgan kod qaytarilmaydi.</b>\n👇 Hammasi to‘g‘rimi?",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "confirm_dncard")
+async def confirm_dncard(callback: types.CallbackQuery, state: FSMContext):
+    user = callback.from_user
+    d = await state.get_data()
+    if any(d.get(k) in (None, "") for k in ("dc_sid", "dc_price", "dc_cost")):
+        await callback.answer("Buyurtma ma’lumotlari topilmadi. Qaytadan boshlang.", show_alert=True)
+        await state.clear()
+        return
+    price, cost, sid = int(d["dc_price"]), int(d["dc_cost"]), d["dc_sid"]
+    await state.clear()
+    if not purchase_rate_ok():
+        await callback.message.answer("⏳ Hozir buyurtmalar ko‘p. 1 daqiqadan keyin qayta urinib ko‘ring.")
+        await callback.answer()
+        return
+    if not deduct_balance_if_sufficient(user.id, price):
+        await callback.message.answer(
+            f"❌ Mablag‘ yetarli emas. Balans: {fmt(get_balance(user.id))} so‘m. Kerak: {fmt(price)} so‘m.\n"
+            "💳 Balansni «💳 Balans va Pul ishlash» bo‘limidan to‘ldiring."
+        )
+        await callback.answer()
+        return
+    title = f"{d['dc_brand']} — {d['dc_pname']}"
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO orders(user_id,service_key,service_name,amount,link,price,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user.id, f"donat_card_{sid}", f"🎁 {title}", 1, d["dc_region"], price, "processing", datetime.now().isoformat(timespec="seconds")),
+        )
+        order_id = cur.lastrowid
+    try:
+        await callback.message.edit_text("⏳ Kod olinmoqda, biroz kuting...")
+    except TelegramBadRequest:
+        pass
+    kind, info = await api_purchase("card", f"vx-cd-{order_id}", user.id, product_sid=sid, max_price=cost)
+    codes = (info.get("codes") if kind == "ok" and isinstance(info, dict) else None) or []
+    await _finish_api_order(
+        callback, user, order_id, price, kind, info, tag="🎁", title="Gift karta buyurtma",
+        detail=f"🎁 <b>Karta:</b> {html.escape(title)}\n🌍 <b>Mintaqa:</b> {html.escape(d['dc_region'])}\n",
+        sync=bool(codes), done_text=f"{title} buyurtmasi qabul qilindi!", eta="Kod tayyorlanmoqda, odatda bir necha soniya.",
+    )
+    if codes:
+        howto, redeem = _card_howto(sid)
+        await deliver_codes(user.id, order_id, f"🎁 {title}", codes, str(info.get("redeem_url") or redeem), howto)
+
+
+# ---------- QIDIRUV ----------
+@dp.callback_query(F.data.startswith("dn_srch:"))
+async def dn_search_start(callback: types.CallbackQuery, state: FSMContext):
+    scope = callback.data.split(":", 1)[1]
+    await state.clear()
+    await state.update_data(srch=scope if scope in ("g", "c") else "g")
+    await state.set_state(BotStates.dn_search)
+    await callback.message.answer("🔍 " + ("O‘yin" if scope == "g" else "Gift karta") + " nomini yozing (masalan: " + ("pubg" if scope == "g" else "steam") + "):")
+    await callback.answer()
+
+
+@dp.message(BotStates.dn_search)
+async def dn_search_input(message: types.Message, state: FSMContext):
+    q = (message.text or "").strip().lower()
+    if len(q) < 2:
+        await message.answer("⚠️ Kamida 2 ta harf yozing.")
+        return
+    scope = (await state.get_data()).get("srch", "g")
+    await state.clear()
+    if scope == "c":
+        cards = await uz_cards()
+        hits = [c for c in cards if q in str(c.get("name", "")).lower() or q in str(c.get("brand", "")).lower()][:15]
+        rows = [[IB(text=str(c.get("name") or c["brand"])[:55], callback_data=f"dn_cb:{c['brand']}")] for c in hits]
+        rows.append([IB(text="⬅️ Orqaga", callback_data="dn_cards:0")])
+    else:
+        groups = uz_groups(await uz_games())
+        hits = [n for n in groups if q in n.lower()][:15]
+        rows = [[IB(text=n[:55], callback_data=f"dn_gp:{gkey(n)}")] for n in hits]
+        rows.append([IB(text="⬅️ Orqaga", callback_data="dn_gm:a:0")])
+    await message.answer(f"🔍 Natija: {len(hits)} ta" if hits else "😔 Hech narsa topilmadi. Boshqa nom bilan urinib ko‘ring.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.message(Command("donatrefresh"), F.from_user.id == ADMIN_ID)
+async def admin_donat_refresh(message: types.Message):
+    """Admin: o'yinlar va kartalar keshini darhol yangilaydi."""
+    _UZ_GAME.clear()
+    games, cards = await uz_games(True), await uz_cards(True)
+    await message.answer(f"✅ Katalog yangilandi: {len(games)} ta o‘yin (mintaqalar bilan), {len(cards)} ta karta brendi.")
 
 
 # ===================== BAZA ZAXIRASI (backup / restore) =====================
@@ -6441,4 +7237,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
