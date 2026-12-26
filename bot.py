@@ -161,10 +161,13 @@ def _is_emoji_key(k: str) -> bool:
     return any(unicodedata.category(c) == "So" or ord(c) >= 0x1F000 or c == "\u20e3" for c in k)
 
 
+NOCE = "\u2060"   # ko'rinmas belgi: emoji oldiga qo'yilsa, u oddiy emoji bo'lib qoladi (animatsiyali emojiga almashtirilmaydi)
+
+
 def rebuild_emoji_re():
     global _EMOJI_RE
     keys = sorted(EMOJI_IDS, key=len, reverse=True)
-    _EMOJI_RE = re.compile("(" + "|".join(re.escape(k) for k in keys) + ")" + _FE0F + "?") if keys else None
+    _EMOJI_RE = re.compile("(?<!" + NOCE + ")(" + "|".join(re.escape(k) for k in keys) + ")" + _FE0F + "?") if keys else None
 
 
 def load_emoji_ids():
@@ -4032,7 +4035,7 @@ def _gift_parse(result) -> list:
             continue
         emoji = str(_gift_pick(g, ("emoji", "sticker_emoji")) or "🎁")
         name = str(_gift_pick(g, ("name", "title")) or "")
-        label = f"{emoji} {name}".strip() if name and name != emoji else emoji
+        label = NOCE + (f"{emoji} {name}".strip() if name and name != emoji else emoji)   # gift emojisi oddiy qoladi
         items.append({"id": str(gid), "stars": stars, "cost": cost, "label": label[:24], "price": gift_sell_price(cost, stars)})
     items.sort(key=lambda x: (x["stars"] or x["cost"], x["id"]))
     return items
@@ -6438,4 +6441,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
